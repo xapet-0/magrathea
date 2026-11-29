@@ -1,0 +1,6 @@
+id: rush01
+display_name: C Piscine Rush 01
+exercises:
+- ex: ex00
+  subject_id: piscine/rush_bsq/rush01
+  xp: 505

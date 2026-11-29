@@ -106,20 +106,18 @@ sync_links() {
     while [ -n "${tools}" ]; do
         t="${tools%% *}"
         [ "${t}" = "${tools}" ] && tools="" || tools="${tools#* }"
-        src="${KIT_ROOT}/bin/${t}"
-        dst="${LOCAL_BIN}/${t}"
-        [ -e "${src}" ] || continue
-        cur="$(readlink -f "${dst}" 2>/dev/null || true)"
-        want="$(readlink -f "${src}" 2>/dev/null || printf '%s' "${src}")"
-        if [ -L "${dst}" ] && [ "${cur}" = "${want}" ] && [ -x "${dst}" ]; then
-            continue
-        fi
+        s="${KIT_ROOT}/bin/${t}"
+        d="${LOCAL_BIN}/${t}"
+        [ -e "${s}" ] || continue
+        cur="$(readlink -f "${d}" 2>/dev/null || true)"
+        [ -n "${cur}" ] || cur="$(readlink "${d}" 2>/dev/null || true)"
+        [ -L "${d}" ] && [ "${cur}" = "${s}" ] && [ -x "${d}" ] && continue
         if [ "${check_mode}" -eq 1 ]; then
-            printf '[STALE/MISSING] %s -> %s\n' "${dst}" "${src}" >&2
+            printf '[STALE/MISSING] %s -> %s\n' "${d}" "${s}" >&2
             count=$((count + 1))
         else
-            ln -sf "${src}" "${dst}"
-            printf '[LINKED] %s -> %s\n' "${dst}" "${src}" >&2
+            ln -sf "${s}" "${d}"
+            printf '[LINKED] %s -> %s\n' "${d}" "${s}" >&2
         fi
     done
     printf '%s\n' "${count}"

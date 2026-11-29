@@ -1,5 +1,5 @@
 Assignment name  : mac.sh
-Turn-in directory: ex03/
+Turn-in directory: ex04/
 Expected files   : MAC.sh
 Allowed functions: None
 --------------------------------------------------------------------------------

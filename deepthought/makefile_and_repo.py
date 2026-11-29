@@ -52,6 +52,78 @@ def check_repo_root_mistakes(repo_dir: Path, module_id: str) -> list[str]:
     return warnings
 
 
+def _unfold_makefile_lines(content: str) -> tuple[str, str]:
+    r"""Strip Makefile comments and unfold backslash continuations in O(N).
+
+    Because backslash-continued variable assignments can indent continuation lines
+    with a leading tab (e.g. `SRCS = \\\n\t*.c`), continuation lines must be
+    joined before distinguishing recipe commands from non-recipe directives.
+    """
+    physical_lines = content.splitlines()
+    uncommented_logical: list[str] = []
+    non_recipe_logical: list[str] = []
+
+    buf: list[str] = []
+    in_continuation = False
+    is_recipe_logical = False
+
+    def _strip_unescaped_comment(line: str) -> str:
+        r"""Remove an unescaped `#` comment suffix while honoring `\#`."""
+        escaped = False
+        for idx, ch in enumerate(line):
+            if escaped:
+                escaped = False
+                continue
+            if ch == "\\":
+                escaped = True
+                continue
+            if ch == "#":
+                return line[:idx]
+        return line
+
+    def _has_line_continuation(line: str) -> bool:
+        """Return True when the line ends with an odd count of backslashes."""
+        bs_count = 0
+        idx = len(line) - 1
+        while idx >= 0 and line[idx] == "\\":
+            bs_count += 1
+            idx -= 1
+        return (bs_count % 2) == 1
+
+    for raw_line in physical_lines:
+        # Preserve full-line comments' continuation semantics if they have no code,
+        # but ignore pure comment lines when starting a new logical statement.
+        if not in_continuation and raw_line.lstrip().startswith("#"):
+            in_continuation = _has_line_continuation(raw_line)
+            continue
+
+        cleaned = _strip_unescaped_comment(raw_line)
+        if not in_continuation:
+            is_recipe_logical = raw_line.startswith("\t")
+
+        continues = _has_line_continuation(cleaned)
+        if continues:
+            buf.append(cleaned[:-1])
+            in_continuation = True
+        else:
+            buf.append(cleaned)
+            logical_line = " ".join(part for part in buf if part != "")
+            uncommented_logical.append(logical_line)
+            if not is_recipe_logical:
+                non_recipe_logical.append(logical_line)
+            buf.clear()
+            in_continuation = False
+            is_recipe_logical = False
+
+    if buf:
+        logical_line = " ".join(part for part in buf if part != "")
+        uncommented_logical.append(logical_line)
+        if not is_recipe_logical:
+            non_recipe_logical.append(logical_line)
+
+    return "\n".join(uncommented_logical), "\n".join(non_recipe_logical)
+
+
 def audit_makefile(
     work_dir: Path,
     *,
@@ -87,19 +159,21 @@ def audit_makefile(
 
     content = makefile.read_text(encoding="utf-8", errors="ignore")
 
-    # 1. Check forbidden wildcards (*.c, *.h, *.o, $(wildcard ...)) per norm.en.pdf III.11
-    cleaned_lines = [
-        line.split("#", 1)[0]
-        for line in content.splitlines()
-        if not line.strip().startswith("#")
-    ]
-    uncommented = "\n".join(cleaned_lines)
-    if re.search(
-        r"\$\(\s*wildcard\b|\$\(\s*shell\s+find\b|\*\.(?:c|h|o)\b", uncommented
+    # Unfold backslash continuations before classifying recipe lines so tab-indented
+    # variable continuations (`SRCS = \\\n\t*.c`) cannot masquerade as shell recipes.
+    uncommented, non_recipe = _unfold_makefile_lines(content)
+    if re.search(r"\$\(\s*wildcard\b|\$\(\s*shell\s+find\b", uncommented) or re.search(
+        r"\*\.(?:c|h|o)\b", non_recipe
     ):
         return MakefileAuditResult(
             False,
             "Norm III.11 violation: Wildcards (*.c, *.h, *.o, $(wildcard)) are strictly forbidden in Makefile; all source files must be explicitly named.",
+            steps,
+        )
+    if re.search(r"(?:^|\s)(?:-static|-nostdlib)(?:\s|$)", uncommented):
+        return MakefileAuditResult(
+            False,
+            "Cheating (-42): Static/nostdlib linking flags are forbidden in Makefile",
             steps,
         )
 

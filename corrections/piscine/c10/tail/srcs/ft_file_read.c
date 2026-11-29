@@ -19,20 +19,33 @@ int	ft_file_count(char *filepath)
 	int		sizetot;
 	char	buf[__BUFF];
 
-	file = open(filepath, O_RDWR);
+	file = open(filepath, O_RDONLY);
 	if (file != -1)
 	{
 		sizetot = 0;
 		size = read(file, buf, __BUFF);
-		while (size != 0)
+		while (size > 0)
 		{
 			sizetot += size;
 			size = read(file, buf, __BUFF);
 		}
+		close(file);
 		return (sizetot);
 	}
-	else
-		return (-1);
+	return (-1);
+}
+
+static void	drain_and_close(int file, int bufsize, char *buf, int i)
+{
+	while (++i < __BUFF && i < bufsize)
+		ft_putchar(buf[i], 1);
+	bufsize = read(file, buf, __BUFF);
+	while (bufsize > 0)
+	{
+		ft_putstr_buf(buf, bufsize);
+		bufsize = read(file, buf, __BUFF);
+	}
+	close(file);
 }
 
 void	ft_file_get(char *filepath, int sizetot, int size)
@@ -42,10 +55,12 @@ void	ft_file_get(char *filepath, int sizetot, int size)
 	int		file;
 	char	buf[__BUFF];
 
-	file = open(filepath, O_RDWR);
+	file = open(filepath, O_RDONLY);
+	if (file < 0)
+		return ;
 	i = 0;
 	bufsize = read(file, buf, __BUFF);
-	while (bufsize != 0 && ((i + 1) * __BUFF < sizetot - size))
+	while (bufsize > 0 && ((i + 1) * __BUFF < sizetot - size))
 	{
 		i++;
 		bufsize = read(file, buf, __BUFF);
@@ -54,12 +69,5 @@ void	ft_file_get(char *filepath, int sizetot, int size)
 		i = -1;
 	else
 		i = (sizetot - size) - (i * __BUFF) - 1;
-	while (++i < __BUFF && i < bufsize)
-		ft_putchar(buf[i], 1);
-	bufsize = read(file, buf, __BUFF);
-	while (bufsize != 0)
-	{
-		ft_putstr_buf(buf, bufsize);
-		bufsize = read(file, buf, __BUFF);
-	}
+	drain_and_close(file, bufsize, buf, i);
 }

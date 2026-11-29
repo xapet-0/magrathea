@@ -1,69 +1,99 @@
 subject_id: c09_ft_split
 fixed_tests:
 - name: basic_charset
-  call: char **v = ft_split("one,two;three", ",;"); for (int i = 0; v[i]; ++i) printf("[%s]",
-    v[i]); printf("\n")
+  call: char **v = ft_split("one,two;three", ",;"); for (int i = 0; v[i]; ++i) { printf("[%s]",
+    v[i]); free(v[i]); } printf("\n"); free(v)
   stdout: '[one][two][three]
 
     '
   tier: baseline
 - name: trim_repeated_separators
-  call: char **v = ft_split("---alpha--beta-", "-"); for (int i = 0; v[i]; ++i) printf("%s|",
-    v[i]); printf("\n")
+  call: char **v = ft_split("---alpha--beta-", "-"); for (int i = 0; v[i]; ++i) {
+    printf("%s|", v[i]); free(v[i]); } printf("\n"); free(v)
   stdout: 'alpha|beta|
 
     '
   tier: baseline
 - name: empty_result
   call: 'char **v = ft_split(";;;;", ";"); printf("%s\n", (v && v[0] == 0) ? "empty"
-    : "bad")'
+    : "bad"); free(v)'
   stdout: 'empty
 
     '
   tier: baseline
 - name: empty_charset_single_word
-  call: char **v = ft_split("hello", ""); printf("%s|%d\n", v[0], v[1] == 0)
+  call: char **v = ft_split("hello", ""); printf("%s|%d\n", v[0], v[1] == 0); free(v[0]);
+    free(v)
   stdout: 'hello|1
 
     '
   tier: edge_case
 - name: test_05_empty_string
-  call: char **v = ft_split("", ",;"); printf("%d\n", v && v[0] == 0)
+  call: char **v = ft_split("", ",;"); printf("%d\n", v && v[0] == 0); free(v)
   tier: edge
   stdout: '1
 
     '
 - name: test_06_empty_str_empty_charset
-  call: char **v = ft_split("", ""); printf("%d\n", v && v[0] == 0)
+  call: char **v = ft_split("", ""); printf("%d\n", v && v[0] == 0); free(v)
   tier: edge
   stdout: '1
 
     '
 - name: test_07_whitespace_charset
   call: char **v = ft_split("  42 \t 1337 \n school ", " \t\n"); for (int i = 0; v[i];
-    ++i) printf("[%s]", v[i]); printf("\n")
+    ++i) { printf("[%s]", v[i]); free(v[i]); } printf("\n"); free(v)
   tier: baseline
   stdout: '[42][1337][school]
 
     '
 - name: test_08_single_char_words
-  call: char **v = ft_split("a:b:c:d:e", ":"); for (int i = 0; v[i]; ++i) printf("%s,",
-    v[i]); printf("\n")
+  call: char **v = ft_split("a:b:c:d:e", ":"); for (int i = 0; v[i]; ++i) { printf("%s,",
+    v[i]); free(v[i]); } printf("\n"); free(v)
   tier: baseline
   stdout: 'a,b,c,d,e,
 
     '
 - name: test_09_no_separators_found
-  call: char **v = ft_split("magrathea", "xyz"); printf("%s|%d\n", v[0], v[1] == 0)
+  call: char **v = ft_split("magrathea", "xyz"); printf("%s|%d\n", v[0], v[1] == 0);
+    free(v[0]); free(v)
   tier: baseline
   stdout: 'magrathea|1
 
     '
 - name: test_10_multi_char_sep_cluster
   call: char **v = ft_split("+-*foo===bar---baz+*+", "+-*="); for (int i = 0; v[i];
-    ++i) printf("[%s]", v[i]); printf("\n")
+    ++i) { printf("[%s]", v[i]); free(v[i]); } printf("\n"); free(v)
   tier: stress
   stdout: '[foo][bar][baz]
+
+    '
+- name: test_11_all_chars_in_charset
+  call: 'char **v = ft_split(" \t\n,,;; ", " \t\n,;"); printf("%d\n", v != 0 && v[0]
+    == 0); free(v)'
+  tier: edge
+  stdout: '1
+
+    '
+- name: test_12_leading_and_trailing_single_word
+  call: 'char **v = ft_split(":::onlyone:::", ":"); printf("%s|%d\n", v[0], v[1]
+    == 0); free(v[0]); free(v)'
+  tier: edge
+  stdout: 'onlyone|1
+
+    '
+- name: test_13_consecutive_delimiters_many_words
+  call: 'char **v = ft_split("1..2...3....4.....5", "."); for (int i = 0; v[i]; ++i)
+    { printf("%s-", v[i]); free(v[i]); } printf("\n"); free(v)'
+  tier: stress
+  stdout: '1-2-3-4-5-
+
+    '
+- name: test_14_high_ascii_and_symbols
+  call: 'char **v = ft_split("@#hello$%world^&42*()", "@#$%^&*()"); for (int i = 0;
+    v[i]; ++i) { printf("[%s]", v[i]); free(v[i]); } printf("\n"); free(v)'
+  tier: stress
+  stdout: '[hello][world][42]
 
     '
 oracle_tests:

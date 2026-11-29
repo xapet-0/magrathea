@@ -1,5 +1,5 @@
 Assignment name  : count_files.sh
-Turn-in directory: ex02/
+Turn-in directory: ex03/
 Expected files   : count_files.sh
 Allowed functions: None
 --------------------------------------------------------------------------------

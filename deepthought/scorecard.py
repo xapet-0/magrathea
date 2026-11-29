@@ -7,6 +7,8 @@ import os
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from deepthought.ui_theme import clip_visible
+
 if TYPE_CHECKING:
     from deepthought.grader import GradeReport
     from deepthought.ui_theme import ThemeEngine
@@ -47,10 +49,14 @@ def classify_five_gates(
     status: str, passed: bool
 ) -> tuple[bool, bool, bool, bool, bool]:
     """Return (gate1_fail, gate2_fail, gate3_fail, gate4_fail, gate5_fail)."""
+    st_low = status.lower()
+    # Map quota rejections to Gate 1 so empty/over-quota pushes never look like Gate 5 diffs.
     g1_fail = (
         "Nothing turned in" in status
         or "main() in function" in status
         or "Extraneous file" in status
+        or "quota exceeded" in st_low
+        or "disk quota" in st_low
     )
     g2_fail = "Cheating" in status or "Norme error" in status
     g3_fail = status.startswith("Does not compile") or "Makefile" in status
@@ -116,7 +122,10 @@ def render_five_gate_scorecard(
                 desc_s = theme.c(g_desc, "muted")
             elif is_fail:
                 badge = theme.c("[FAIL]", "err", "bold")
-                desc_s = theme.c(f"{g_desc}  <-- {st}", "err", "bold")
+                head_len = len(f"    [FAIL] {g_id}: ")
+                raw_desc = f"{g_desc}  <-- {st}"
+                desc_fit = clip_visible(raw_desc, max(10, 79 - head_len))
+                desc_s = theme.c(desc_fit, "err", "bold")
                 stopped = True
             elif is_ok:
                 badge = theme.c("[PASS]", "ok", "bold")
@@ -153,16 +162,22 @@ def render_five_gate_scorecard(
     lines = [f"{theme.c('===>', 'accent', 'bold')} {theme.bold(header)}"]
     stopped = False
     for g_id, g_desc, is_ok, is_fail in gates:
-        dots = "." * max(2, 48 - len(g_desc))
+        dots_n = max(2, 48 - len(g_desc))
         if stopped:
             status_s = theme.c("SKIP", "muted")
         elif is_fail:
-            status_s = f"{theme.c('KO', 'err', 'bold')} ({st})"
+            # Shrink dot padding and clip long statuses so every scorecard row stays <= 79 cols.
+            avail_after = 79 - (2 + len(g_id) + 2 + len(g_desc) + 2)
+            dots_n = max(2, min(dots_n, avail_after - (5 + len(st))))
+            st_max = max(4, avail_after - dots_n - 5)
+            st_fit = st if len(st) <= st_max else clip_visible(st, st_max)
+            status_s = f"{theme.c('KO', 'err', 'bold')} ({st_fit})"
             stopped = True
         elif is_ok:
             status_s = theme.c("OK", "ok", "bold")
         else:
             status_s = theme.c("SKIP", "muted")
+        dots = "." * dots_n
         lines.append(
             f"  {theme.c(g_id, 'muted')}  {g_desc} {theme.c(dots, 'muted')} {status_s}"
         )

@@ -29,30 +29,40 @@ void	no_args(char **argv)
 	}
 }
 
+static void	flush_stdin_buf(char *buf, int len, char **args)
+{
+	if (errno != 0)
+		print_error(args, 1);
+	else
+	{
+		buf[len] = '\0';
+		ft_putstr_buf(buf, len);
+	}
+	free(buf);
+}
+
 void	no_args_stdin(int size, char **args)
 {
 	int		i;
 	char	c[1];
 	char	*buf;
 
+	if (size <= 0)
+	{
+		no_args(args);
+		return ;
+	}
 	buf = malloc(sizeof(char) * (size + 1));
 	if (buf == NULL)
 		return ;
 	i = 0;
-	while (read(0, c, 1) != 0)
+	while (errno == 0 && read(0, c, 1) > 0)
 	{
-		if (errno != 0)
-		{
-			print_error(args, 1);
-			return ;
-		}
 		if (i >= size)
 			ft_swap_tail(buf, size);
 		else
 			i++;
 		buf[i - 1] = c[0];
 	}
-	i = -1;
-	while (++i < size && buf[i])
-		ft_putchar(buf[i], 1);
+	flush_stdin_buf(buf, i, args);
 }

@@ -29,18 +29,30 @@ fixed_tests:
 
     '
   name: rush01_too_many_arguments
-- name: test_05_valid_grid_reversed
+- name: test_05_valid_grid_unique_a
   args:
-  - 1 2 2 2 4 3 2 1 1 2 2 2 4 3 2 1
+  - 4 2 2 1 1 2 3 3 4 2 2 1 1 2 3 3
   tier: baseline
-  stdout: 'Error
+  stdout: '1 2 3 4
+
+    2 1 4 3
+
+    3 4 2 1
+
+    4 3 1 2
 
     '
-- name: test_06_valid_grid_symmetric
+- name: test_06_valid_grid_unique_b
   args:
-  - 2 1 2 3 2 3 2 1 2 1 2 3 2 3 2 1
+  - 3 3 2 1 2 1 2 4 4 2 1 2 1 2 3 3
   tier: baseline
-  stdout: 'Error
+  stdout: '1 2 3 4
+
+    2 1 4 3
+
+    4 3 1 2
+
+    3 4 2 1
 
     '
 - name: test_07_invalid_digit_5
@@ -69,6 +81,19 @@ fixed_tests:
   - 4 1 2 2 4 2 2 1 4 1 2 2 4 2 2 1
   tier: edge
   stdout: 'Error
+
+    '
+- name: test_11_valid_grid_unique_c
+  args:
+  - 3 3 2 1 2 1 3 3 4 2 1 2 1 2 4 2
+  tier: edge
+  stdout: '1 2 3 4
+
+    2 1 4 3
+
+    4 3 2 1
+
+    3 4 1 2
 
     '
 folder_examples:

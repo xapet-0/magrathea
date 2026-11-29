@@ -15,6 +15,8 @@ int main(int ac, char **av)
     if (a[0] == '0' || b[0] == '0') { write(1, "0\n", 2); return 0; }
     int la = slen(a), lb = slen(b);
     int *res = malloc(sizeof(int) * (la + lb));
+    if (!res)
+        return 1;
     for (int i = 0; i < la + lb; i++) res[i] = 0;
     for (int i = la - 1; i >= 0; i--) {
         for (int j = lb - 1; j >= 0; j--) {

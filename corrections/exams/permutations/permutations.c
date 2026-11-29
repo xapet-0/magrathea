@@ -29,6 +29,11 @@ int main(int ac, char **av)
             if (s[i] > s[j]) { char t = s[i]; s[i] = s[j]; s[j] = t; }
     char *cur = malloc(n + 1);
     int *used = calloc(n, sizeof(int));
+    if (!cur || !used) {
+        free(cur);
+        free(used);
+        return 1;
+    }
     gen(s, n, cur, used, 0);
     free(cur);
     free(used);

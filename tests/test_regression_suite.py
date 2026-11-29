@@ -855,7 +855,7 @@ class TestMagratheaRegressionSuite(unittest.TestCase):
             )
 
     def test_26(self) -> None:
-        """AUDIT-01: Gate 2 normalizes C line-splicing (\\\\n) before main()/asm checks."""
+        r"""AUDIT-01: Gate 2 normalizes C line-splicing (\\n) before main()/asm checks."""
         spliced_main = self.work / "spliced_main.c"
         spliced_main.write_text(
             "int mai\\\nn(void)\n{\n\treturn (0);\n}\n", encoding="utf-8"
@@ -1350,6 +1350,255 @@ class TestMagratheaRegressionSuite(unittest.TestCase):
         )
         self.assertNotEqual(huge_scale.returncode, 0)
         self.assertIn("out of range", huge_scale.stderr.lower())
+
+    def test_37(self) -> None:
+        r"""DIFF-CAT-VE: Expose \r/^M and \x00 control bytes, pinpoint line/col <= 79 cols, and highlight intra-line spans."""
+        from deepthought.grader import describe_first_mismatch, format_unified_diff
+        from deepthought.ui_theme import ANSI_ESCAPE_RE, ThemeEngine
+
+        diff_cr = format_unified_diff("hello\n", "hello\r\n")
+        self.assertIn("-hello^M$", diff_cr)
+        self.assertIn("+hello$", diff_cr)
+        self.assertIn("Mismatch at line 1, col 6:", diff_cr)
+        for line in diff_cr.splitlines():
+            self.assertLessEqual(len(line), 79, line)
+
+        diff_nul = format_unified_diff("ab\n", "a\0b\n")
+        self.assertIn("-a^@b$", diff_nul)
+        self.assertIn("Mismatch at line 1, col 2:", diff_nul)
+
+        note_eof = describe_first_mismatch("abc\n", "abc")
+        self.assertIn("Mismatch at line 1, col 4: got EOF", note_eof)
+        self.assertLessEqual(len(note_eof), 79)
+
+        plain_theme = ThemeEngine("plain")
+        self.assertEqual(plain_theme.colorize_trace(diff_cr), diff_cr)
+
+        color_theme = ThemeEngine("42-cluster")
+        color_theme.enabled = True
+        colored = color_theme.colorize_trace(diff_cr)
+        self.assertIn("\033[7m", colored)
+        self.assertIn("(ACTUAL)", colored)
+        self.assertIn("(EXPECTED)", colored)
+        self.assertEqual(
+            ANSI_ESCAPE_RE.sub("", colored)
+            .replace("  (ACTUAL)", "")
+            .replace("  (EXPECTED)", ""),
+            diff_cr,
+        )
+
+    def test_38(self) -> None:
+        """IFDEF-MAIN: Ignore #ifdef TEST / #if 0 mains while rejecting active main() in c_function."""
+        from deepthought.compiler_and_symbols import has_main_definition
+
+        header = "\n".join(
+            (KIT_ROOT / "corrections/piscine/c04/ft_strlen/ft_strlen.c")
+            .read_text(encoding="utf-8")
+            .splitlines()[:11]
+        )
+        ok_dir = self.work / "ifdef_ok"
+        ok_dir.mkdir()
+        src_ok = ok_dir / "ft_strlen.c"
+        src_ok.write_text(
+            header
+            + "\n\nint\tft_strlen(char *str)\n{\n\tint\ti;\n\n\ti = 0;\n"
+            + "\twhile (str[i])\n\t\ti++;\n\treturn (i);\n}\n\n"
+            + "#ifdef TEST\n#include <stdio.h>\nint\tmain(void)\n{\n"
+            + '\tprintf("%d\\n", ft_strlen("42"));\n\treturn (0);\n}\n#endif\n',
+            encoding="utf-8",
+        )
+        self.assertFalse(has_main_definition(src_ok))
+        rep_ok = grade_subject(
+            KIT_ROOT,
+            "piscine/c04/ft_strlen",
+            ok_dir,
+            enforce_norm=False,
+        )
+        self.assertTrue(rep_ok.passed, rep_ok.trace)
+
+        bad_dir = self.work / "active_main"
+        bad_dir.mkdir()
+        src_bad = bad_dir / "ft_strlen.c"
+        src_bad.write_text(
+            src_ok.read_text(encoding="utf-8").replace("#ifdef TEST", "#if 1"),
+            encoding="utf-8",
+        )
+        self.assertTrue(has_main_definition(src_bad))
+        rep_bad = grade_subject(
+            KIT_ROOT,
+            "piscine/c04/ft_strlen",
+            bad_dir,
+            enforce_norm=False,
+        )
+        self.assertFalse(rep_bad.passed)
+        self.assertIn("main()", rep_bad.status)
+
+    def test_39(self) -> None:
+        """SHELL01-EX: Map Shell 01 to ex01..ex08 and evaluate 1-liners without default Sh-Norm."""
+        import importlib.machinery
+        import importlib.util
+
+        loader = importlib.machinery.SourceFileLoader(
+            "moul_cli_t39", str(KIT_ROOT / "bin/moulinette")
+        )
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        moul = importlib.util.module_from_spec(spec)
+        loader.exec_module(moul)
+
+        self.assertEqual(
+            moul.piscine_exercise_slot("piscine/shell01/print_groups.sh"),
+            ("shell01", "ex01"),
+        )
+        self.assertEqual(
+            moul.piscine_exercise_slot("piscine/shell01/add_chelou.sh"),
+            ("shell01", "ex08"),
+        )
+
+        sh_dir = self.work / "shell01_oneliner"
+        sh_dir.mkdir()
+        (sh_dir / "print_groups.sh").write_text(
+            "id -nG $FT_USER | tr ' ' ',' | tr -d '\\n'\n",
+            encoding="utf-8",
+        )
+        rep = grade_subject(KIT_ROOT, "piscine/shell01/print_groups.sh", sh_dir)
+        self.assertTrue(rep.passed, rep.trace)
+        rep_forced_norm = grade_subject(
+            KIT_ROOT,
+            "piscine/shell01/print_groups.sh",
+            sh_dir,
+            enforce_norm=True,
+        )
+        self.assertFalse(rep_forced_norm.passed)
+        self.assertIn("Norme", rep_forced_norm.status)
+
+    def test_40(self) -> None:
+        """CURRICULUM-SEP: Standalone rush00..02/bsq pools and real rush01 multi-grid validation."""
+        import importlib.machinery
+        import importlib.util
+
+        loader = importlib.machinery.SourceFileLoader(
+            "moul_cli_t40", str(KIT_ROOT / "bin/moulinette")
+        )
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        moul = importlib.util.module_from_spec(spec)
+        loader.exec_module(moul)
+
+        for mod_name in ("rush00", "rush01", "rush02", "bsq"):
+            self.assertEqual(
+                moul.piscine_exercise_slot(f"piscine/rush_bsq/{mod_name}"),
+                (mod_name, "ex00"),
+            )
+
+        fake_r01 = self.work / "fake_rush01"
+        fake_r01.mkdir()
+        (fake_r01 / "main.c").write_text(
+            "#include <unistd.h>\n"
+            "int main(int ac, char **av) {\n"
+            "\tif (ac == 2 && av[1][0] == '4' && av[1][2] == '3')\n"
+            '\t\twrite(1, "1 2 3 4\\n2 3 4 1\\n3 4 1 2\\n4 1 2 3\\n", 32);\n'
+            '\telse\n\t\twrite(1, "Error\\n", 6);\n'
+            "\treturn (0);\n}\n",
+            encoding="utf-8",
+        )
+        rep = grade_subject(
+            KIT_ROOT,
+            "piscine/rush_bsq/rush01",
+            fake_r01,
+            enforce_norm=False,
+        )
+        self.assertFalse(rep.passed, "Hardcoded rush01 stub must fail valid grid tests 05/06")
+
+    def test_41(self) -> None:
+        """MAKEFILE-GLOB: Allow rm -f *.o in recipe lines while banning source globbing."""
+        from deepthought.makefile_and_repo import audit_makefile
+
+        mk_ok = self.work / "mk_clean_ok"
+        mk_ok.mkdir()
+        (mk_ok / "main.c").write_text("int main(void) { return 0; }\n", encoding="utf-8")
+        (mk_ok / "Makefile").write_text(
+            "NAME = app\nSRCS = main.c\nOBJS = $(SRCS:.c=.o)\n"
+            "CFLAGS = -Wall -Wextra -Werror\n\n"
+            "all: $(NAME)\n\n"
+            "$(NAME): $(OBJS)\n\tcc $(CFLAGS) $(OBJS) -o $(NAME)\n\n"
+            "clean:\n\trm -f *.o\n\n"
+            "fclean: clean\n\trm -f $(NAME)\n\n"
+            "re: fclean all\n",
+            encoding="utf-8",
+        )
+        res_ok = audit_makefile(mk_ok, expected_binary_or_lib="app")
+        self.assertTrue(res_ok.ok, res_ok.reason)
+
+        mk_bad = self.work / "mk_src_glob"
+        mk_bad.mkdir()
+        (mk_bad / "main.c").write_text("int main(void) { return 0; }\n", encoding="utf-8")
+        (mk_bad / "Makefile").write_text(
+            "NAME = app\nSRCS = *.c\nCFLAGS = -Wall -Wextra -Werror\n\n"
+            "all:\n\tcc $(CFLAGS) $(SRCS) -o $(NAME)\n\n"
+            "clean:\n\trm -f *.o\n\nfclean: clean\n\trm -f $(NAME)\n\nre: fclean all\n",
+            encoding="utf-8",
+        )
+        res_bad = audit_makefile(mk_bad, expected_binary_or_lib="app")
+        self.assertFalse(res_bad.ok)
+        self.assertIn("Wildcards", res_bad.reason)
+
+    def test_42(self) -> None:
+        """VOGSPHERE-100MB & STRUCTS: Enforce 100 MB quota and designated initializers for reversed field orders."""
+        from deepthought.vogsphere import check_vogsphere_quota, init_vogsphere_repo
+
+        ws = self.work / "vog_quota"
+        info = init_vogsphere_repo(ws, clean=True)
+        bare = Path(info["bare_repo"])
+        rendu = Path(info["rendu_dir"])
+        self.assertTrue(check_vogsphere_quota(bare)[0])
+        self.assertFalse(check_vogsphere_quota(bare, max_bytes=1)[0])
+
+        (rendu / "big.bin").write_bytes(b"A" * 16384)
+        subprocess.run(["git", "add", "big.bin"], cwd=str(rendu), check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "big"], cwd=str(rendu), check=True)
+        push_fail = run_captured_process(
+            ["git", "push", "origin", "HEAD"],
+            cwd=rendu,
+            isolated_home=self.home,
+            extra_env={"VOGSPHERE_QUOTA_KB": "1"},
+        )
+        self.assertNotEqual(push_fail.returncode, 0)
+        self.assertIn("quota exceeded", (push_fail.stdout + push_fail.stderr).lower())
+
+        # Official 42 exam subject order has `next` before `data`; designated init must pass!
+        lf_sub = self.work / "lf_next_first"
+        lf_sub.mkdir()
+        (lf_sub / "ft_list.h").write_text(
+            "typedef struct s_list { struct s_list *next; void *data; } t_list;\n",
+            encoding="utf-8",
+        )
+        (lf_sub / "ft_list_foreach.c").write_text(
+            (KIT_ROOT / "corrections/exams/ft_list_foreach/ft_list_foreach.c").read_text(
+                encoding="utf-8"
+            ),
+            encoding="utf-8",
+        )
+        rep_lf = grade_subject(KIT_ROOT, "exams/ft_list_foreach", lf_sub, is_exam=True)
+        self.assertTrue(rep_lf.passed, rep_lf.trace)
+
+    def test_43(self) -> None:
+        """NO-NORM-FLAG: enforce_norm=False skips Norminette on Piscine C while None enforces it."""
+        sub = self.work / "no_norm_piscine"
+        sub.mkdir()
+        (sub / "ft_putchar.c").write_text(
+            "#include <unistd.h>\nvoid ft_putchar(char c) { write(1, &c, 1); }\n",
+            encoding="utf-8",
+        )
+        rep_default = grade_subject(KIT_ROOT, "piscine/c00/ft_putchar", sub)
+        self.assertFalse(rep_default.passed)
+        self.assertIn("Norme", rep_default.status)
+
+        rep_no_norm = grade_subject(
+            KIT_ROOT,
+            "piscine/c00/ft_putchar",
+            sub,
+            enforce_norm=False,
+        )
+        self.assertTrue(rep_no_norm.passed, rep_no_norm.trace)
 
 
 if __name__ == "__main__":

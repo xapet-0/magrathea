@@ -10,6 +10,11 @@ from pathlib import Path
 import shutil
 import subprocess
 import tempfile
+from typing import Any
+
+# Official Vogsphere per-repository disk quota (100 MiB) per vogsphere-doc.en.pdf.
+VOGSPHERE_MAX_REPO_BYTES = 100 * 1024 * 1024
+_VOGSPHERE_MAX_REPO_KB = VOGSPHERE_MAX_REPO_BYTES // 1024
 
 
 def _resolve_paths(path_arg: Path) -> tuple[Path, Path]:
@@ -24,15 +29,59 @@ def _resolve_paths(path_arg: Path) -> tuple[Path, Path]:
     return path_arg, path_arg / "vogsphere.git"
 
 
+# Enforce the 100 MB repository disk quota on every receive before printing the
+# transaction banner so oversized pushes fail fast with an authentic server message.
 _VOGSPHERE_HOOK_SH = """\
 #!/bin/sh
-UUID="$(cat /proc/sys/kernel/random/uuid 2>/dev/null || uuidgen 2>/dev/null || printf '%s' "$(od -x /dev/urandom | head -1)")"
+set -eu
+
+QUOTA_KB="${VOGSPHERE_QUOTA_KB:-102400}"
+REPO_KB="$(du -sk . 2>/dev/null | awk 'NR==1 {print $1}')"
+case "${REPO_KB:-0}" in
+    ''|*[!0-9]*) REPO_KB=0 ;;
+    *) ;;
+esac
+OBJ_DIR="${GIT_OBJECT_DIRECTORY:-}"
+if [ -n "$OBJ_DIR" ] && [ -d "$OBJ_DIR" ]; then
+    OBJ_KB="$(du -sk "$OBJ_DIR" 2>/dev/null | awk 'NR==1 {print $1}')"
+    case "${OBJ_KB:-0}" in
+        ''|*[!0-9]*) OBJ_KB=0 ;;
+        *) ;;
+    esac
+    case "$OBJ_DIR" in
+        /*)
+            REPO_ABS="$(pwd -P)"
+            case "$OBJ_DIR" in
+                "$REPO_ABS"/*) ;;
+                *) REPO_KB=$((REPO_KB + OBJ_KB)) ;;
+            esac
+            ;;
+        *) ;;
+    esac
+fi
+
+if [ "$REPO_KB" -gt "$QUOTA_KB" ]; then
+    printf 'vogsphere: (ERROR) Repository quota exceeded (%s KB > %s KB).\\n' \\
+        "$REPO_KB" "$QUOTA_KB" >&2
+    exit 1
+fi
+
+UUID="$(cat /proc/sys/kernel/random/uuid 2>/dev/null || true)"
+if [ -z "$UUID" ] && command -v uuidgen >/dev/null 2>&1; then
+    UUID="$(uuidgen 2>/dev/null || true)"
+fi
+if [ -z "$UUID" ]; then
+    UUID="$(od -x /dev/urandom | awk 'NR==1 {print $2$3"-"$4"-"$5; exit}')"
+fi
 NOW="$(date '+%Y-%m-%d %H:%M:%S')"
-echo "vogsphere: (INFO) Transaction ID : $UUID"
-echo "vogsphere: (INFO) Please mention this ID in any ticket you create concerning this transaction"
-echo "vogsphere: (INFO) This transaction has been started at $NOW, server time."
-echo "vogsphere: (INFO) Rights will be determined using this time, so do NOT cut the connection."
-echo "vogsphere: (INFO) You have read and write rights on this repository"
+printf 'vogsphere: (INFO) Transaction ID : %s\\n' "$UUID"
+printf 'vogsphere: (INFO) Please mention this ID in any ticket you create '
+printf 'concerning this transaction\\n'
+printf 'vogsphere: (INFO) This transaction has been started at %s, ' "$NOW"
+printf 'server time.\\n'
+printf 'vogsphere: (INFO) Rights will be determined using this time, '
+printf 'so do NOT cut the connection.\\n'
+printf 'vogsphere: (INFO) You have read and write rights on this repository\\n'
 """
 
 
@@ -277,6 +326,94 @@ def cleanup_vogsphere_temp() -> int:
     return removed
 
 
+def check_vogsphere_quota(
+    path_arg: Path, max_bytes: int | None = None
+) -> tuple[bool, int]:
+    """Check whether bare Vogsphere repository disk usage is within the 100 MB quota."""
+    effective_max = VOGSPHERE_MAX_REPO_BYTES if max_bytes is None else max_bytes
+    _, bare_repo = _resolve_paths(path_arg)
+    if not bare_repo.exists():
+        return True, 0
+    total_bytes = 0
+    # Traverse the bare repository in a single linear pass without following symlinks
+    # so disk usage accounts for packed/loose objects without risking symlink loops.
+    for root, _, filenames in os.walk(bare_repo, followlinks=False):
+        for fname in filenames:
+            fpath = Path(root) / fname
+            try:
+                if not fpath.is_symlink():
+                    total_bytes += fpath.stat().st_size
+            except OSError:
+                continue
+    return total_bytes <= effective_max, total_bytes
+
+
+def vogsphere_status_summary(
+    path_arg: Path, work_dir: Path | None = None
+) -> dict[str, Any]:
+    """Inspect pushed refs, local unpushed changes, and Vogsphere 100 MB quota status."""
+    workspace_root, bare_repo = _resolve_paths(path_arg)
+    local_tree = Path(work_dir).resolve() if work_dir else (workspace_root / "rendu")
+    quota_ok, repo_bytes = check_vogsphere_quota(bare_repo)
+    summary: dict[str, Any] = {
+        "bare_repo": str(bare_repo),
+        "work_dir": str(local_tree),
+        "has_commits": False,
+        "branch": "",
+        "head_short": "",
+        "dirty_files": [],
+        "unpushed_commits": 0,
+        "quota_ok": quota_ok,
+        "repo_bytes": repo_bytes,
+        "max_bytes": VOGSPHERE_MAX_REPO_BYTES,
+    }
+    if bare_repo.exists():
+        refs_res = subprocess.run(
+            [
+                "git",
+                "--git-dir",
+                str(bare_repo),
+                "for-each-ref",
+                "--sort=-committerdate",
+                "--format=%(refname:short) %(objectname:short)",
+                "refs/heads/",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        ref_lines = [ln.strip() for ln in refs_res.stdout.splitlines() if ln.strip()]
+        if ref_lines:
+            summary["has_commits"] = True
+            parts = ref_lines[0].split(None, 1)
+            summary["branch"] = parts[0]
+            summary["head_short"] = parts[1] if len(parts) > 1 else ""
+
+    if (local_tree / ".git").exists():
+        st_res = subprocess.run(
+            ["git", "status", "--porcelain"],
+            cwd=str(local_tree),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        summary["dirty_files"] = [
+            ln.strip() for ln in st_res.stdout.splitlines() if ln.strip()
+        ]
+        # Compare local HEAD against remote tracking refs to catch forgotten `git push`
+        # before the student triggers a penalized `grademe` attempt.
+        ahead_res = subprocess.run(
+            ["git", "rev-list", "--count", "HEAD", "--not", "--remotes"],
+            cwd=str(local_tree),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if ahead_res.returncode == 0 and ahead_res.stdout.strip().isdigit():
+            summary["unpushed_commits"] = int(ahead_res.stdout.strip())
+    return summary
+
+
 def has_commits(bare_repo: Path) -> bool:
     """Return True if the Vogsphere bare repository contains at least one commit."""
     _, bare_repo = _resolve_paths(bare_repo)
@@ -308,12 +445,16 @@ def collect_pushed_files(path_arg: Path, slug: str | None = None) -> tuple[bool,
     """
     Clone ONLY from the bare Vogsphere repository into a clean staging directory.
     Never reads uncommitted or unpushed files from local working trees.
-    Supports custom branch names, rejects symlinks (SIM-F04), and tracks temp dirs for cleanup.
+    Supports custom branch names, enforces the 100 MB quota, rejects symlinks (SIM-F04),
+    and tracks temp dirs for cleanup.
     Returns (has_push: bool, checkout_dir: Path).
     """
     _, bare_repo = _resolve_paths(path_arg)
     if not has_commits(bare_repo):
         return False, bare_repo.parent / "__empty_vogsphere__"
+    quota_ok, _ = check_vogsphere_quota(bare_repo)
+    if not quota_ok:
+        return False, bare_repo.parent / "__quota_exceeded_vogsphere__"
     cleanup_vogsphere_temp()
     tmp_checkout = Path(tempfile.mkdtemp(prefix="vogsphere_pull_"))
     _ACTIVE_VOGSPHERE_PULL_DIRS.append(tmp_checkout)

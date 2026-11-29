@@ -282,12 +282,58 @@ def _verified_label(label: str, session_id: str | None, env: dict[str, str]) -> 
     return label if _confirm_locked(session_id, env) else f"{label} (unverified)"
 
 
+def _try_darwin_lock(env: dict[str, str]) -> tuple[bool, str] | None:
+    """Lock the active macOS GUI session via CGSession or pmset fallback."""
+    cgsession_sys = (
+        "/System/Library/CoreServices/Menu Extras/User.menu"
+        "/Contents/Resources/CGSession"
+    )
+    cg_bin = (
+        cgsession_sys if os.path.isfile(cgsession_sys) else shutil.which("CGSession")
+    )
+    if cg_bin:
+        try:
+            res = subprocess.run(
+                [cg_bin, "-suspend"],
+                env=env,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=3.0,
+                check=False,
+            )
+            if res.returncode == 0:
+                return True, "darwin:CGSession"
+        except Exception:
+            pass
+    pmset_bin = shutil.which("pmset")
+    if pmset_bin:
+        try:
+            res = subprocess.run(
+                [pmset_bin, "displaysleepnow"],
+                env=env,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=3.0,
+                check=False,
+            )
+            if res.returncode == 0:
+                return True, "darwin:pmset(unverified)"
+        except Exception:
+            pass
+    return None
+
+
 def lock_cluster_session(env: dict[str, str] | None = None) -> tuple[bool, str]:
     """
     Execute desktop-aware session locking with ownership pre-checks and state verification.
     Returns (locked_ok, backend_name).
     """
     env = env or _build_session_env()
+    if sys.platform.startswith("darwin"):
+        darwin_res = _try_darwin_lock(env)
+        if darwin_res is not None:
+            return darwin_res
+        return False, "darwin:none"
     session_id = _resolve_logind_session_id(env)
 
     # 1. Virtual Console (TTY) fallback when no X11/Wayland display is active
@@ -408,8 +454,23 @@ def lock_cluster_session(env: dict[str, str] | None = None) -> tuple[bool, str]:
 
 
 def get_idle_milliseconds(env: dict[str, str] | None = None) -> int:
-    """Query user idle time in milliseconds via Mutter IdleMonitor, xprintidle, or /dev/pts."""
+    """Query user idle time in milliseconds via Darwin IOHID, Mutter, xprintidle, or /dev/pts."""
     env = env or _build_session_env()
+    if sys.platform.startswith("darwin") and shutil.which("ioreg"):
+        try:
+            res = subprocess.run(
+                ["ioreg", "-c", "IOHIDSystem"],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=1.2,
+                check=False,
+            )
+            m = re.search(r'"HIDIdleTime"\s*=\s*(\d+)', res.stdout)
+            if m:
+                return int(m.group(1)) // 1_000_000
+        except Exception:
+            pass
     if _dbus_name_has_owner("org.gnome.Mutter.IdleMonitor", env):
         cmd = [
             "dbus-send",
@@ -486,7 +547,6 @@ def evaluate_escalation_stage(idle_minutes: float, cfg: FtLockConfig) -> str:
 
 def main() -> int:
     """CLI entrypoint for ft_lock session locking and idle policy checks."""
-    """CLI entrypoint for ft_lock session locking and idle policy checks."""
     parser = argparse.ArgumentParser(
         description="ft_lock (42 Network cluster session locker & idle policy)"
     )
@@ -519,7 +579,9 @@ def main() -> int:
         idle_min = idle_ms / 60000.0
         stage = evaluate_escalation_stage(idle_min, cfg)
         desktop = (
-            env.get("XDG_CURRENT_DESKTOP") or env.get("DESKTOP_SESSION") or "headless"
+            env.get("XDG_CURRENT_DESKTOP")
+            or env.get("DESKTOP_SESSION")
+            or ("macos-aqua" if sys.platform.startswith("darwin") else "headless")
         )
         print("ft_lock (42 Network lockscreen@42network.org integration)")
         print(

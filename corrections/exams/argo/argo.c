@@ -13,15 +13,20 @@ static void skip_ws(FILE *f)
 
 static int parse_value(FILE *f, char **out, size_t *len, size_t *cap);
 
-static void buf_append(char **out, size_t *len, size_t *cap, char ch)
+static int buf_append(char **out, size_t *len, size_t *cap, char ch)
 {
 	if (*len + 2 >= *cap)
 	{
-		*cap = (*cap == 0) ? 256 : (*cap * 2);
-		*out = realloc(*out, *cap);
+		size_t ncap = (*cap == 0) ? 256 : (*cap * 2);
+		char *nb = realloc(*out, ncap);
+		if (!nb)
+			return (-1);
+		*out = nb;
+		*cap = ncap;
 	}
 	(*out)[(*len)++] = ch;
 	(*out)[*len] = '\0';
+	return (0);
 }
 
 static int parse_string(FILE *f, char **out, size_t *len, size_t *cap, int *err_tok)
@@ -32,12 +37,14 @@ static int parse_string(FILE *f, char **out, size_t *len, size_t *cap, int *err_
 		*err_tok = c;
 		return (-1);
 	}
-	buf_append(out, len, cap, '"');
+	if (buf_append(out, len, cap, '"') < 0)
+		return (-1);
 	while ((c = getc(f)) != EOF)
 	{
 		if (c == '"')
 		{
-			buf_append(out, len, cap, '"');
+			if (buf_append(out, len, cap, '"') < 0)
+				return (-1);
 			return (0);
 		}
 		if (c == '\\')
@@ -48,11 +55,13 @@ static int parse_string(FILE *f, char **out, size_t *len, size_t *cap, int *err_
 				*err_tok = nxt;
 				return (-1);
 			}
-			buf_append(out, len, cap, '\\');
-			buf_append(out, len, cap, (char)nxt);
+			if (buf_append(out, len, cap, '\\') < 0)
+				return (-1);
+			if (buf_append(out, len, cap, (char)nxt) < 0)
+				return (-1);
 		}
-		else
-			buf_append(out, len, cap, (char)c);
+		else if (buf_append(out, len, cap, (char)c) < 0)
+			return (-1);
 	}
 	*err_tok = EOF;
 	return (-1);
@@ -63,7 +72,8 @@ static int parse_int(FILE *f, char **out, size_t *len, size_t *cap, int *err_tok
 	int c = getc(f);
 	if (c == '-')
 	{
-		buf_append(out, len, cap, '-');
+		if (buf_append(out, len, cap, '-') < 0)
+			return (-1);
 		c = getc(f);
 	}
 	if (!isdigit(c))
@@ -73,7 +83,8 @@ static int parse_int(FILE *f, char **out, size_t *len, size_t *cap, int *err_tok
 	}
 	while (isdigit(c))
 	{
-		buf_append(out, len, cap, (char)c);
+		if (buf_append(out, len, cap, (char)c) < 0)
+			return (-1);
 		c = getc(f);
 	}
 	if (c != EOF)
@@ -89,12 +100,14 @@ static int parse_map(FILE *f, char **out, size_t *len, size_t *cap, int *err_tok
 		*err_tok = c;
 		return (-1);
 	}
-	buf_append(out, len, cap, '{');
+	if (buf_append(out, len, cap, '{') < 0)
+		return (-1);
 	skip_ws(f);
 	c = getc(f);
 	if (c == '}')
 	{
-		buf_append(out, len, cap, '}');
+		if (buf_append(out, len, cap, '}') < 0)
+			return (-1);
 		return (0);
 	}
 	if (c != EOF)
@@ -111,7 +124,8 @@ static int parse_map(FILE *f, char **out, size_t *len, size_t *cap, int *err_tok
 			*err_tok = c;
 			return (-1);
 		}
-		buf_append(out, len, cap, ':');
+		if (buf_append(out, len, cap, ':') < 0)
+			return (-1);
 		skip_ws(f);
 		if (parse_value(f, out, len, cap) < 0)
 			return (-1);
@@ -119,7 +133,8 @@ static int parse_map(FILE *f, char **out, size_t *len, size_t *cap, int *err_tok
 		c = getc(f);
 		if (c == '}')
 		{
-			buf_append(out, len, cap, '}');
+			if (buf_append(out, len, cap, '}') < 0)
+				return (-1);
 			return (0);
 		}
 		if (c != ',')
@@ -127,7 +142,8 @@ static int parse_map(FILE *f, char **out, size_t *len, size_t *cap, int *err_tok
 			*err_tok = c;
 			return (-1);
 		}
-		buf_append(out, len, cap, ',');
+		if (buf_append(out, len, cap, ',') < 0)
+			return (-1);
 	}
 }
 

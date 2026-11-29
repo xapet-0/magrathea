@@ -97,6 +97,53 @@ fixed_tests:
   stdout: 'FEDCBA|1
 
     '
+- name: test_11_null_content_element
+  setup:
+  - struct s_stack *s = init()
+  - push(s, NULL)
+  - int e_before = isEmpty(s)
+  - int p_null = (peek(s) == NULL)
+  - int d_null = (pop(s) == NULL)
+  - int e_after = isEmpty(s)
+  call: printf("%d,%d,%d,%d\n", e_before, p_null, d_null, e_after); free(s)
+  tier: edge
+  stdout: '0,1,1,1
+
+    '
+- name: test_12_multiple_empty_refill_cycles
+  setup:
+  - struct s_stack *s = init()
+  - push(s, "x"); char *a = (char *)pop(s); int e1 = isEmpty(s);
+  - push(s, "y"); char *b = (char *)pop(s); int e2 = isEmpty(s);
+  - push(s, "z"); char *c = (char *)pop(s); int e3 = isEmpty(s);
+  call: printf("%s,%d,%s,%d,%s,%d\n", a, e1, b, e2, c, e3); free(s)
+  tier: edge
+  stdout: 'x,1,y,1,z,1
+
+    '
+- name: test_13_pop_on_empty_preserves_stack
+  setup:
+  - struct s_stack *s = init()
+  - pop(s); pop(s); pop(s); push(s, "ok");
+  - char *p = (char *)peek(s)
+  - char *d = (char *)pop(s)
+  - int e = isEmpty(s)
+  call: printf("%s,%s,%d\n", p, d, e); free(s)
+  tier: edge
+  stdout: 'ok,ok,1
+
+    '
+- name: test_14_stress_50_elements_lifo
+  setup:
+  - struct s_stack *s = init()
+  - 'int ok = 1; long sum = 0; for (long i = 1; i <= 50; ++i) push(s, (void *)i);
+    for (long i = 50; i >= 1; --i) { long v = (long)pop(s); if (v != i) ok = 0; sum
+    += v; }'
+  call: printf("%d,%ld,%d\n", ok, sum, isEmpty(s)); free(s)
+  tier: stress
+  stdout: '1,1275,1
+
+    '
 folder_examples:
 - expected: 'Output: 42,1\n    struct s_stack *s = init(); printf("%d,%d,%d\n", isEmpty(s),
     peek(s) == NULL, pop(s) == NULL)\n    Output: 1,1,1\n    struct s_stack *s = init();

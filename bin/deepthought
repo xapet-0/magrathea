@@ -3,11 +3,20 @@
 
 from __future__ import annotations
 
-import argparse
-import os
-from pathlib import Path
-import re
 import sys
+
+if sys.platform == "win32":
+    print(
+        "Error: Native Windows is not supported; "
+        "run Magrathea inside WSL2, Linux, or macOS.",
+        file=sys.stderr,
+    )
+    raise SystemExit(2)
+
+import argparse  # noqa: E402
+import os  # noqa: E402
+from pathlib import Path  # noqa: E402
+import re  # noqa: E402
 
 KIT_ROOT = (
     Path(__file__).resolve().parents[1]
@@ -16,8 +25,6 @@ KIT_ROOT = (
 )
 if str(KIT_ROOT) not in sys.path:
     sys.path.insert(0, str(KIT_ROOT))
-
-import yaml  # noqa: E402, F401
 
 from deepthought.grader import (  # noqa: E402
     GradeReport,
@@ -129,12 +136,20 @@ def resolve_exercise_dir(
 
     for cand in [
         KIT_ROOT / "workspace" / subj_rel,
+        KIT_ROOT / "workspace" / "piscine" / target_leaf,
         KIT_ROOT / "workspace" / "rendu" / target_leaf,
         KIT_ROOT / "workspace" / "exams" / target_leaf,
         Path.cwd() / target_leaf,
         Path.cwd(),
     ]:
-        if cand.is_dir() and any(cand.glob(f"{target_leaf}.*")):
+        if cand.is_dir() and (
+            any(cand.glob(f"{target_leaf}.*"))
+            or (cand / "Makefile").is_file()
+            or (
+                target_leaf in {"rush00", "rush01", "rush02", "bsq"}
+                and any(cand.rglob("*.c"))
+            )
+        ):
             return Path(os.path.abspath(str(cand)))
 
     return Path(os.path.abspath(str(KIT_ROOT / "workspace" / subj_rel)))
@@ -146,22 +161,43 @@ def resolve_exercise_turnin_dir(
     ex_id: str,
     clean_leaf: str,
     expected_files: list[str],
+    allow_root_glob: bool = False,
 ) -> Path:
-    """
-    Locate student files strictly inside `module_repo_dir` (NEVER in `corrections/`!).
+    """Locate student files strictly inside `module_repo_dir` (never in `corrections/`).
+
     Checks:
       1. <module_repo_dir>/<ex_code>       (e.g. workspace/piscine/c00/ex00)
       2. <module_repo_dir>/<ex_id>         (e.g. workspace/piscine/c00/c00_ft_putchar)
       3. <module_repo_dir>/<clean_leaf>    (e.g. workspace/piscine/c00/ft_putchar)
-      4. <module_repo_dir> directly ONLY if expected file is at top level
+      4. <module_repo_dir> directly when expected files exist at root or nested subdirs
     """
     for sub_name in (ex_code, ex_id, clean_leaf):
         cand = module_repo_dir / sub_name
         if cand.is_dir():
             return cand
     for exp in expected_files:
-        if "*" not in exp and (module_repo_dir / exp).is_file():
+        if "*" not in exp and "?" not in exp and (module_repo_dir / exp).is_file():
             return module_repo_dir
+        if (
+            allow_root_glob
+            and ("*" in exp or "?" in exp)
+            and any(module_repo_dir.glob(exp))
+        ):
+            return module_repo_dir
+    # Fall back to recursive discovery on single-project pools (e.g., rush01 `srcs/*.c`).
+    if (
+        allow_root_glob
+        and module_repo_dir.is_dir()
+        and any(
+            (p.suffix in {".c", ".h"} or p.name == "Makefile")
+            and not any(
+                part.startswith(".") for part in p.relative_to(module_repo_dir).parts
+            )
+            for p in module_repo_dir.rglob("*")
+            if p.is_file()
+        )
+    ):
+        return module_repo_dir
     return module_repo_dir / ex_code
 
 
@@ -305,6 +341,7 @@ def run_grade_exercise(
         sub_dir,
         is_exam=is_exam,
         strict=args.strict,
+        enforce_norm=args.norm,
         subj_dir_override=subj_dir,
         reveal_tests=reveal,
     )
@@ -438,14 +475,19 @@ def run_grade_module(raw_mod: str, args: argparse.Namespace, theme: ThemeEngine)
             ex.get("ex", f"ex{idx:02d}") if isinstance(ex, dict) else f"ex{idx:02d}"
         )
         clean_leaf = _MODULE_PREFIX_RE.sub("", ex_id)
-        subj_rel = f"piscine/{mod_slug}/{ex_id}"
-        subj_dir = KIT_ROOT / "subjects" / "piscine" / mod_slug / ex_id
-        if not subj_dir.is_dir():
-            alt_dir = KIT_ROOT / "subjects" / "piscine" / mod_slug / clean_leaf
-            if alt_dir.is_dir():
-                subj_dir = alt_dir
-                ex_id = clean_leaf
-                subj_rel = f"piscine/{mod_slug}/{clean_leaf}"
+        norm_raw = raw_id.strip("/")
+        if norm_raw and (KIT_ROOT / "subjects" / norm_raw).is_dir():
+            subj_rel = norm_raw
+            subj_dir = KIT_ROOT / "subjects" / norm_raw
+        else:
+            subj_rel = f"piscine/{mod_slug}/{ex_id}"
+            subj_dir = KIT_ROOT / "subjects" / "piscine" / mod_slug / ex_id
+            if not subj_dir.is_dir():
+                alt_dir = KIT_ROOT / "subjects" / "piscine" / mod_slug / clean_leaf
+                if alt_dir.is_dir():
+                    subj_dir = alt_dir
+                    ex_id = clean_leaf
+                    subj_rel = f"piscine/{mod_slug}/{clean_leaf}"
 
         meta = _load_yaml(subj_dir / "meta.yml")
         exp_files = meta.get("expected_files") or [f"{clean_leaf}.c"]
@@ -453,9 +495,18 @@ def run_grade_module(raw_mod: str, args: argparse.Namespace, theme: ThemeEngine)
             (ex.get("xp") if isinstance(ex, dict) else None) or meta.get("xp", 100)
         )
 
-        sub_dir = resolve_exercise_turnin_dir(
-            repo_dir, ex_code, ex_id, clean_leaf, exp_files
-        )
+        # Standalone project pools (rush00..02, bsq) keep corrections under corrections/<subj_rel>.
+        if args.self_test and (KIT_ROOT / "corrections" / subj_rel).is_dir():
+            sub_dir = (KIT_ROOT / "corrections" / subj_rel).resolve()
+        else:
+            sub_dir = resolve_exercise_turnin_dir(
+                repo_dir,
+                ex_code,
+                ex_id,
+                clean_leaf,
+                exp_files,
+                allow_root_glob=(total_exs == 1),
+            )
         reveal = resolve_trace_mode(args) == "helpful"
         rep: GradeReport = grade_subject(
             KIT_ROOT,
@@ -463,6 +514,7 @@ def run_grade_module(raw_mod: str, args: argparse.Namespace, theme: ThemeEngine)
             sub_dir,
             is_exam=False,
             strict=args.strict,
+            enforce_norm=args.norm,
             subj_dir_override=subj_dir if subj_dir.is_dir() else None,
             reveal_tests=reveal,
         )
@@ -515,13 +567,15 @@ def run_grade_module(raw_mod: str, args: argparse.Namespace, theme: ThemeEngine)
 
     off_pct = int(round((official_passed / max(1, total_exs)) * 100))
     prac_pct = int(round((practice_passed / max(1, total_exs)) * 100))
-    score_role = "ok" if off_pct == 100 else ("warn" if off_pct > 0 else "err")
+    score_role = "ok" if off_pct == 100 else ("warn" if off_pct >= 50 else "err")
+    val_badge = "VALIDATED >=50%" if off_pct >= 50 else "BELOW 50%"
 
     print("")
     print(
         f"{theme.c('===>', 'accent', 'bold')} "
         f"grade: {theme.c(f'{off_pct}% ({official_passed}/{total_exs} official)', score_role, 'bold')} "
-        f"| practice: {prac_pct}% ({practice_passed}/{total_exs})"
+        f"| practice: {prac_pct}% ({practice_passed}/{total_exs}) "
+        f"[{theme.c(val_badge, score_role, 'bold')}]"
     )
     try:
         rel_trace = trace_file.relative_to(KIT_ROOT)
@@ -579,6 +633,20 @@ Commands:
         "--strict",
         action="store_true",
         help="Enable strict sandbox & dual-compiler checks",
+    )
+    parser.add_argument(
+        "--norm",
+        action="store_const",
+        const=True,
+        default=None,
+        help="Force 42 Norminette / Sh-Norm check",
+    )
+    parser.add_argument(
+        "--no-norm",
+        action="store_const",
+        const=False,
+        dest="norm",
+        help="Skip 42 Norminette check on Piscine exercises",
     )
     parser.add_argument(
         "--self-test",

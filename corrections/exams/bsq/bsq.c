@@ -12,6 +12,7 @@ static int solve_stream(int fd)
         if (len + 1 >= cap) {
             cap *= 2;
             char *nb = malloc(cap);
+            if (!nb) { free(buf); return 0; }
             for (int i = 0; i < len; i++) nb[i] = buf[i];
             free(buf);
             buf = nb;
@@ -43,6 +44,7 @@ static int solve_stream(int fd)
         }
     }
     int *dp = malloc(sizeof(int) * rows * cols);
+    if (!dp) { free(buf); return 0; }
     int best_sz = 0, best_r = 0, best_c = 0;
     for (int i = 0; i < rows; i++) {
         for (int j = 0; j < cols; j++) {

@@ -3,7 +3,7 @@ check_leaks: true
 fixed_tests:
 - name: can_cycle_detector_T01
   description: has_cycle
-  call: t_list a = {1, 0}; t_list b = {2, 0}; t_list c = {3, 0}; a.next = &b; b.next
+  call: t_list a = {.data = 1, .next = 0}; t_list b = {.data = 2, .next = 0}; t_list c = {.data = 3, .next = 0}; a.next = &b; b.next
     = &c; c.next = &b; printf("%d\n", cycle_detector(&a))
   stdout: '1
 
@@ -12,7 +12,7 @@ fixed_tests:
   tier: baseline
 - name: can_cycle_detector_T02
   description: linear_list
-  call: t_list a = {1, 0}; t_list b = {2, 0}; t_list c = {3, 0}; a.next = &b; b.next
+  call: t_list a = {.data = 1, .next = 0}; t_list b = {.data = 2, .next = 0}; t_list c = {.data = 3, .next = 0}; a.next = &b; b.next
     = &c; printf("%d\n", cycle_detector(&a))
   stdout: '0
 
@@ -29,45 +29,45 @@ fixed_tests:
   tier: baseline
 - name: can_cycle_detector_T04_self_cycle
   description: single_node_self_cycle
-  call: t_list a = {42, 0}; a.next = &a; printf("%d\n", cycle_detector(&a))
+  call: t_list a = {.data = 42, .next = 0}; a.next = &a; printf("%d\n", cycle_detector(&a))
   stdout: '1
 
     '
   category: Edge Case
   tier: edge_case
 - name: test_05_single_node_no_cycle
-  call: t_list a = {1, 0}; printf("%d\n", cycle_detector(&a))
+  call: t_list a = {.data = 1, .next = 0}; printf("%d\n", cycle_detector(&a))
   tier: edge
   stdout: '0
 
     '
 - name: test_06_two_node_cycle
-  call: t_list a = {1, 0}, b = {2, 0}; a.next = &b; b.next = &a; printf("%d\n", cycle_detector(&a))
+  call: t_list a = {.data = 1, .next = 0}, b = {.data = 2, .next = 0}; a.next = &b; b.next = &a; printf("%d\n", cycle_detector(&a))
   tier: edge
   stdout: '1
 
     '
 - name: test_07_two_node_no_cycle
-  call: t_list a = {1, 0}, b = {2, 0}; a.next = &b; printf("%d\n", cycle_detector(&a))
+  call: t_list a = {.data = 1, .next = 0}, b = {.data = 2, .next = 0}; a.next = &b; printf("%d\n", cycle_detector(&a))
   tier: baseline
   stdout: '0
 
     '
 - name: test_08_four_node_cycle_to_head
-  call: t_list d={4,0},c={3,&d},b={2,&c},a={1,&b}; d.next=&a; printf("%d\n", cycle_detector(&a))
+  call: t_list d = {.data = 4, .next = 0},c = {.data = 3, .next = &d},b = {.data = 2, .next = &c},a = {.data = 1, .next = &b}; d.next=&a; printf("%d\n", cycle_detector(&a))
   tier: baseline
   stdout: '1
 
     '
 - name: test_09_five_node_tail_self_loop
-  call: t_list e={5,0},d={4,&e},c={3,&d},b={2,&c},a={1,&b}; e.next=&e; printf("%d\n",
+  call: t_list e = {.data = 5, .next = 0},d = {.data = 4, .next = &e},c = {.data = 3, .next = &d},b = {.data = 2, .next = &c},a = {.data = 1, .next = &b}; e.next=&e; printf("%d\n",
     cycle_detector(&a))
   tier: edge
   stdout: '1
 
     '
 - name: test_10_six_node_linear
-  call: t_list f={6,0},e={5,&f},d={4,&e},c={3,&d},b={2,&c},a={1,&b}; printf("%d\n",
+  call: t_list f = {.data = 6, .next = 0},e = {.data = 5, .next = &f},d = {.data = 4, .next = &e},c = {.data = 3, .next = &d},b = {.data = 2, .next = &c},a = {.data = 1, .next = &b}; printf("%d\n",
     cycle_detector(&a))
   tier: stress
   stdout: '0

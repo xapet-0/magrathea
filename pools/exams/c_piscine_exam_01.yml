@@ -5,76 +5,63 @@ levels:
 - level: 0
   points: 16
   candidates:
+  - ft_strlen
+  - ft_putstr
+  - ft_strcpy
+  - ft_swap
+  - rev_print
   - first_word
   - fizzbuzz
-  - repeat_alpha
-  - rot_13
-  - rotone
-  - search_and_replace
-  - ulstr
-  - alpha_mirror
-  - do_op
-  - first_unique
 - level: 1
   points: 16
   candidates:
-  - fix_a
-  - fix_loop
-  - fix_parser
-  - fix_result
-  - fix_z
-  - frequency_character
-  - ft_abs
-  - ft_add
-  - ft_atoi
+  - repeat_alpha
+  - rot_13
+  - rotone
+  - ulstr
+  - search_and_replace
+  - ft_strcmp
+  - ft_strrev
 - level: 2
   points: 17
   candidates:
-  - ft_bubblesort
+  - alpha_mirror
+  - camel_to_snake
+  - snake_to_camel
+  - ft_atoi
+  - ft_strdup
   - ft_bzero
-  - ft_count_words
-  - ft_dec
-  - ft_div
-  - ft_inc
-  - ft_interval
   - ft_isdigit
-  - ft_mod
 - level: 3
   points: 17
   candidates:
-  - ft_mul
-  - ft_pow
-  - ft_searchinsert
+  - do_op
+  - inter
+  - union
+  - wdmatch
+  - last_word
+  - max
   - ft_strchr
-  - ft_strdel
-  - ft_strdiff
-  - ft_strdup
-  - ft_sub
-  - ft_subtract
 - level: 4
   points: 17
   candidates:
-  - ft_sum_digits
-  - git_audit
-  - gold_gain
-  - index_case
-  - infin_add
-  - infin_mult
-  - inter
-  - inter_space
-  - inter_union
+  - is_power_of_2
+  - print_bits
+  - reverse_bits
+  - swap_bits
+  - ft_strcspn
+  - ft_strpbrk
+  - is_anagram
 - level: 5
   points: 17
   candidates:
-  - interval_space
-  - interval_spaces
-  - is_anagram
-  - is_consonant
-  - is_palindrome
-  - last_word
-  - max
-  - union
-  - wdmatch
+  - epur_str
+  - expand_str
+  - ft_range
+  - ft_rrange
+  - pgcd
+  - lcm
+  - paramsum
 pool_group: piscine
 rank_order: 4
 prerequisites:

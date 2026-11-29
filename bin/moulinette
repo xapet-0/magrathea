@@ -3,6 +3,15 @@
 
 from __future__ import annotations
 
+import sys
+
+if sys.platform == "win32":
+    print(
+        "Error: Native Windows is not supported; run Magrathea inside WSL2, Linux, or macOS.",
+        file=sys.stderr,
+    )
+    raise SystemExit(2)
+
 import argparse
 from collections.abc import Callable, Iterator
 import contextlib
@@ -17,7 +26,6 @@ import shlex
 import shutil
 import signal
 import subprocess
-import sys
 import time
 from typing import Any
 
@@ -43,8 +51,6 @@ KIT_ROOT = (
 if str(KIT_ROOT) not in sys.path:
     sys.path.insert(0, str(KIT_ROOT))
 
-import yaml  # noqa: E402
-
 from deepthought.grader import (  # noqa: E402
     TRACE_MODES,
     GradeReport,
@@ -69,6 +75,7 @@ from deepthought.ui_theme import (  # noqa: E402
     clip_visible,
     is_viewport_tty,
 )
+import yaml  # noqa: E402
 
 DEFAULT_LOGIN = os.environ.get("USER") or os.environ.get("LOGNAME") or "student"
 
@@ -269,6 +276,7 @@ def ensure_workspace_directories() -> None:
         try:
             mod_dir.mkdir(parents=True, exist_ok=True)
             data = fast_load_yaml(pool_file)
+            valid_links: dict[str, str] = {}
             for idx, ex in enumerate(data.get("exercises") or []):
                 raw_id = (
                     (ex.get("subject_id") or ex.get("id") or "")
@@ -282,9 +290,23 @@ def ensure_workspace_directories() -> None:
                     else f"ex{idx:02d}"
                 )
                 (mod_dir / ex_id).mkdir(parents=True, exist_ok=True)
+                valid_links[ex_code] = ex_id
                 ex_link = mod_dir / ex_code
-                if not ex_link.exists():
+                # Refresh managed exNN symlinks when a pool's numbering shifts (e.g. shell01 ex01..ex08).
+                if ex_link.is_symlink():
+                    try:
+                        if os.readlink(ex_link) != ex_id:
+                            ex_link.unlink()
+                            ex_link.symlink_to(ex_id)
+                    except OSError:
+                        pass
+                elif not ex_link.exists():
                     ex_link.symlink_to(ex_id)
+            for cand in mod_dir.glob("ex[0-9][0-9]"):
+                if cand.is_symlink() and cand.name not in valid_links:
+                    target_name = os.readlink(cand)
+                    if target_name in valid_links.values():
+                        cand.unlink(missing_ok=True)
         except OSError:
             pass
 
@@ -892,23 +914,44 @@ def expected_turnin_files(resolved_subject: str, slug_leaf: str) -> list[str]:
     return declared or [f"{slug_leaf}.c"]
 
 
+@functools.lru_cache(maxsize=1)
+def _piscine_slot_index() -> dict[str, tuple[str, str]]:
+    """Build an O(1) lookup map from canonical/leaf subject keys to (module, exNN) slots."""
+    index: dict[str, tuple[str, str]] = {}
+    piscine_dir = KIT_ROOT / "pools" / "piscine"
+    if not piscine_dir.is_dir():
+        return index
+    # Process rush_bsq last only as fallback; standalone rush00..02/bsq win for their slugs.
+    pool_files = sorted(
+        piscine_dir.glob("*.yml"),
+        key=lambda p: (1 if p.stem == "rush_bsq" else 0, p.stem),
+    )
+    for pool_file in pool_files:
+        mod = pool_file.stem
+        data = fast_load_yaml(pool_file)
+        for idx, ex in enumerate(data.get("exercises") or []):
+            raw_id = (
+                (ex.get("subject_id") or ex.get("id") or "")
+                if isinstance(ex, dict)
+                else str(ex)
+            )
+            ex_code = str(
+                ex.get("ex", f"ex{idx:02d}") if isinstance(ex, dict) else f"ex{idx:02d}"
+            )
+            norm_raw = raw_id.strip("/")
+            if norm_raw:
+                index.setdefault(norm_raw, (mod, ex_code))
+                index.setdefault(f"piscine/{mod}/{Path(norm_raw).name}", (mod, ex_code))
+    return index
+
+
 def piscine_exercise_slot(resolved_subject: str) -> tuple[str, str] | None:
     """('c00', 'ex00') for 'piscine/c00/ft_putchar', as numbered in the module pool. None outside the Piscine."""
     parts = Path(resolved_subject).parts
     if len(parts) != 3 or parts[0] != "piscine":
         return None
-    pool = fast_load_yaml(KIT_ROOT / "pools" / "piscine" / f"{parts[1]}.yml")
-    for idx, ex in enumerate(pool.get("exercises") or []):
-        raw_id = (
-            (ex.get("subject_id") or ex.get("id") or "")
-            if isinstance(ex, dict)
-            else str(ex)
-        )
-        if Path(raw_id).name == parts[2]:
-            return parts[1], str(
-                ex.get("ex", f"ex{idx:02d}") if isinstance(ex, dict) else f"ex{idx:02d}"
-            )
-    return None
+    norm = "/".join(parts)
+    return _piscine_slot_index().get(norm)
 
 
 _EX_FOLDER_RE = re.compile(r"^ex\d{2}$")
@@ -992,6 +1035,29 @@ def resolve_submission_dir(
         for sub_name in (ex_code, Path(resolved_subject).name, slug_leaf):
             if (repo / sub_name).is_dir():
                 return repo / sub_name
+        # Allow standalone 42 projects (rush00..02, bsq) to turn in directly at repo root
+        # or inside nested source folders (`srcs/*.c`) when root contains no `.c`/ex00 files.
+        pool_exs = (
+            fast_load_yaml(KIT_ROOT / "pools" / "piscine" / f"{mod_slug}.yml").get(
+                "exercises"
+            )
+            or []
+        )
+        if len(pool_exs) == 1:
+            root_hit = any(
+                any(repo.glob(pat))
+                if ("*" in pat or "?" in pat)
+                else (repo / pat).is_file()
+                for pat in expected_turnin_files(resolved_subject, slug_leaf)
+            )
+            nested_hit = not root_hit and any(
+                (p.suffix in {".c", ".h"} or p.name == "Makefile")
+                and not any(part.startswith(".") for part in p.relative_to(repo).parts)
+                for p in repo.rglob("*")
+                if p.is_file()
+            )
+            if root_hit or nested_hit:
+                return repo
         return repo / ex_code
 
     if not is_kit_root and (cwd / slug_leaf).is_dir():
@@ -1010,36 +1076,8 @@ def resolve_submission_dir(
 
 
 def colorize_trace(trace_text: str, theme: ThemeEngine) -> str:
-    """Apply theme colors to a Deepthought grading trace."""
-    if theme.name == "plain":
-        return trace_text
-    out: list[str] = []
-    for line in trace_text.splitlines():
-        if line.startswith("= ") and line.endswith("="):
-            if "Final grade: 100" in line:
-                out.append(theme.c(line, "ok", "bold"))
-            elif "Final grade: 0" in line or "Final grade: -42" in line:
-                out.append(theme.c(line, "err", "bold"))
-            else:
-                out.append(theme.c(line, "primary", "bold"))
-        elif (
-            line.startswith(">>>>>>>>>> FAILURE")
-            or "Cheating (-42)" in line
-            or "Diff KO :(" in line
-            or "Norme error" in line
-        ):
-            out.append(theme.c(line, "err", "bold"))
-        elif "Diff OK :D" in line or line == "OK" or line.endswith(": OK!"):
-            out.append(theme.c(line, "ok", "bold"))
-        elif line.startswith("$> "):
-            out.append(theme.c(line, "accent"))
-        elif line.startswith("+") and not line.startswith("+++"):
-            out.append(theme.c(line, "ok"))
-        elif line.startswith("-") and not line.startswith("---"):
-            out.append(theme.c(line, "err"))
-        else:
-            out.append(line)
-    return "\n".join(out)
+    """Apply theme colors to a Deepthought grading trace via shared ThemeEngine highlighter."""
+    return theme.colorize_trace(trace_text)
 
 
 def _format_preview_exercises(
@@ -1611,15 +1649,26 @@ def print_catalog_list(
         )
         return 0
 
-    # Case 2: Specific Piscine Module (with rush00..02 / bsq support)
-    if target_clean in {"rush00", "rush01", "rush02", "bsq", "rush"}:
-        target_clean = "rush_bsq"
+    # Case 2: Specific Piscine Module (with standalone rush00..02 / bsq projects)
+    if target_clean == "rush":
+        target_clean = "rush00"
     if target_clean and (piscine_dir / f"{target_clean}.yml").exists():
         pool_file = piscine_dir / f"{target_clean}.yml"
         data = fast_load_yaml(pool_file)
         title = data.get("display_name") or data.get("title") or target_clean
         exs = data.get("exercises") or []
-        subj_mod = _rel_or_tilde(KIT_ROOT / "subjects" / "piscine" / target_clean)
+        first_raw_id = (
+            (exs[0].get("subject_id") or exs[0].get("id") or "")
+            if (exs and isinstance(exs[0], dict))
+            else (str(exs[0]) if exs else "")
+        )
+        subj_root_cand = KIT_ROOT / "subjects" / first_raw_id
+        subj_mod_dir = (
+            subj_root_cand.parent
+            if first_raw_id and subj_root_cand.is_dir()
+            else (KIT_ROOT / "subjects" / "piscine" / target_clean)
+        )
+        subj_mod = _rel_or_tilde(subj_mod_dir)
         ws_mod = _rel_or_tilde(find_module_repo(target_clean))
         print(
             _catalog_banner(
@@ -1668,9 +1717,12 @@ def print_catalog_list(
             ex_label = (
                 ex.get("ex", f"ex{idx:02d}") if isinstance(ex, dict) else f"ex{idx:02d}"
             )
-            m_path = (
-                KIT_ROOT / "subjects" / "piscine" / target_clean / ex_id / "meta.yml"
+            canon_rel = (
+                raw_id.strip("/")
+                if (KIT_ROOT / "subjects" / raw_id.strip("/")).is_dir()
+                else f"piscine/{target_clean}/{ex_id}"
             )
+            m_path = KIT_ROOT / "subjects" / canon_rel / "meta.yml"
             meta = fast_load_yaml(m_path) if m_path.exists() else {}
             clean_leaf = _MODULE_PREFIX_RE.sub("", ex_id)
             exp = ", ".join(
@@ -1687,7 +1739,7 @@ def print_catalog_list(
                     exp,
                     allow,
                     str(xp),
-                    "OK" if f"piscine/{target_clean}/{ex_id}" in validated else "-",
+                    "OK" if canon_rel in validated else "-",
                 )
             )
         _print_exercise_table(rows, "EX", 4, "XP", table_max, theme)
@@ -2228,7 +2280,7 @@ def evaluate_exercise_or_module(
     *,
     explicit_dir: str | None,
     exam_flag: bool,
-    norm_flag: bool,
+    norm_flag: bool | None,
     strict_flag: bool,
     watch_flag: bool,
     is_practice: bool,
@@ -2375,7 +2427,12 @@ def evaluate_exercise_or_module(
         print("")
         print(
             render_five_gate_scorecard(
-                res, theme, is_exam=is_exam, norm_enabled=norm_flag
+                res,
+                theme,
+                is_exam=is_exam,
+                norm_enabled=(
+                    bool(norm_flag) if norm_flag is not None else (not is_exam)
+                ),
             )
         )
         if not res.passed and (
@@ -2604,6 +2661,9 @@ def resolve_exercise_in_nav_context(target: str, nav_stack: list[str]) -> str:
                 ).lower()
                 clean_leaf = _MODULE_PREFIX_RE.sub("", ex_id)
                 if norm_clean in {ex_code, ex_id.lower(), clean_leaf.lower()}:
+                    norm_raw = raw_id.strip("/")
+                    if norm_raw and (KIT_ROOT / "subjects" / norm_raw).is_dir():
+                        return norm_raw
                     return f"piscine/{mod}/{ex_id}"
     if nav_stack and nav_stack[0] == "piscine exam":
         if len(nav_stack) == 3 and clean.isdigit():
@@ -3339,7 +3399,7 @@ def interactive_moulinette_repl(
                     _set_notice(theme.c(f"Parse error: {exc}", "err", "bold"))
                     continue
 
-                explicit_grade_cmd = tokens[0].lower() in {"grade", "eval"}
+                explicit_grade_cmd = tokens[0].lower() in {"grade", "eval", "g"}
                 if explicit_grade_cmd and len(tokens) == 1:
                     if len(nav_stack) == 2 and nav_stack[0] == "piscine":
                         _run_captured(
@@ -3369,7 +3429,15 @@ def interactive_moulinette_repl(
                 if explicit_grade_cmd and len(tokens) > 1:
                     tokens = tokens[1:]
 
-                cmd0 = tokens[0].lower()
+                _repl_shortcuts = {
+                    "s": "subject",
+                    "t": "trace",
+                    "tm": "trace-mode",
+                    "w": "watch",
+                    "v": "vogsphere",
+                    "vog": "vogsphere",
+                }
+                cmd0 = _repl_shortcuts.get(tokens[0].lower(), tokens[0].lower())
                 arg1 = " ".join(tokens[1:]).strip() if len(tokens) > 1 else None
                 in_exam_section = bool(nav_stack and nav_stack[0] == "piscine exam")
 
@@ -3409,18 +3477,8 @@ def interactive_moulinette_repl(
                     }:
                         _navigate_to(["piscine exam"])
                         continue
-                    if arg1_low in piscine_mods or arg1_low in {
-                        "rush00",
-                        "rush01",
-                        "rush02",
-                        "bsq",
-                        "rush",
-                    }:
-                        mod_t = (
-                            "rush_bsq"
-                            if arg1_low in {"rush00", "rush01", "rush02", "bsq", "rush"}
-                            else arg1_low
-                        )
+                    if arg1_low in piscine_mods or arg1_low in {"rush"}:
+                        mod_t = "rush00" if arg1_low == "rush" else arg1_low
                         _navigate_to(["piscine", mod_t])
                         continue
                     trk_t = resolve_exam_track_name(arg1_low)
@@ -3474,6 +3532,35 @@ def interactive_moulinette_repl(
 
                 if cmd0 == "trace":
                     _show_last_trace(use_pager=False)
+                    continue
+
+                if cmd0 == "vogsphere":
+                    from deepthought.vogsphere import (
+                        VOGSPHERE_MAX_REPO_BYTES,
+                        vogsphere_status_summary,
+                    )
+
+                    def _print_vog() -> None:
+                        vog_root = KIT_ROOT / "workspace"
+                        st = vogsphere_status_summary(vog_root, Path.cwd())
+                        used_kb = st["repo_bytes"] // 1024
+                        max_mb = VOGSPHERE_MAX_REPO_BYTES // (1024 * 1024)
+                        q_state = "OK" if st["quota_ok"] else "EXCEEDED"
+                        print(
+                            theme.c(
+                                "== Vogsphere Workspace Status ==", "primary", "bold"
+                            )
+                        )
+                        print(f"  quota : {used_kb} KB / {max_mb} MB [{q_state}]")
+                        if st["has_commits"]:
+                            print(f"  head  : {st['branch']} @ {st['head_short']}")
+                        else:
+                            print("  head  : no local Vogsphere bare commits")
+                        print(
+                            f"  dirty : {len(st['dirty_files'])} | ahead: {st['unpushed_commits']}"
+                        )
+
+                    _run_captured("vogsphere", _print_vog)
                     continue
 
                 if cmd0 == "less":
@@ -3622,6 +3709,8 @@ def interactive_moulinette_repl(
                         repl_exam = True
                     elif tok == "--norm":
                         repl_norm = True
+                    elif tok == "--no-norm":
+                        repl_norm = False
                     elif tok == "--strict":
                         repl_strict = True
                     elif tok == "--self-test":
@@ -3868,8 +3957,17 @@ def main() -> int:
     )
     parser.add_argument(
         "--norm",
-        action="store_true",
-        help="Force 42 Norminette check even in exam mode",
+        action="store_const",
+        const=True,
+        default=None,
+        help="Force 42 Norminette check even in exam mode or on shell scripts",
+    )
+    parser.add_argument(
+        "--no-norm",
+        action="store_const",
+        const=False,
+        dest="norm",
+        help="Skip 42 Norminette check on Piscine exercises",
     )
     parser.add_argument(
         "--strict",

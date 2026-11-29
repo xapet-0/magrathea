@@ -41,6 +41,7 @@ void	no_args_stdin(int size, char **args);
 void	gest_args(int argc, char **argv);
 int		ft_atoi(char *str);
 char	*ft_strdup(char *src);
+void	free_dup_args(char **args);
 void	print_file(int argc, char **args, int octet);
 void	print_illegal(char *name, char *obj);
 void	print_error(char **args, int i);

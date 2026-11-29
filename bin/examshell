@@ -3,6 +3,15 @@
 
 from __future__ import annotations
 
+import sys
+
+if sys.platform == "win32":
+    print(
+        "Error: Native Windows is not supported; run Magrathea inside WSL2, Linux, or macOS.",
+        file=sys.stderr,
+    )
+    raise SystemExit(2)
+
 import argparse
 import cmd
 from collections.abc import Callable, Sequence
@@ -21,8 +30,11 @@ import shlex
 import shutil
 import signal
 import subprocess
-import sys
-import termios
+
+try:
+    import termios
+except ImportError:
+    termios = None  # type: ignore[assignment]
 import textwrap
 import threading
 import time
@@ -32,8 +44,6 @@ _SELF_DIR = Path(__file__).resolve().parent
 KIT_ROOT = _SELF_DIR if (_SELF_DIR / "pools").exists() else _SELF_DIR.parent
 if str(KIT_ROOT) not in sys.path:
     sys.path.insert(0, str(KIT_ROOT))
-
-import yaml  # noqa: E402
 
 from deepthought.catalog import (  # noqa: E402
     CatalogValidationError,
@@ -61,17 +71,26 @@ from deepthought.ui_theme import (  # noqa: E402
     visible_len,
 )
 from deepthought.vogsphere import (  # noqa: E402
+    VOGSPHERE_MAX_REPO_BYTES,
     collect_pushed_files,
     init_vogsphere_repo,
+    vogsphere_status_summary,
 )
+import yaml  # noqa: E402
 
 NORMAL_MODE_ALLOWLIST = frozenset(
     {
         "status",
+        "s",
         "subject",
         "sub",
         "grademe",
+        "g",
         "trace",
+        "t",
+        "vogsphere",
+        "vog",
+        "v",
         "logs",
         "diagnostics",
         "more",
@@ -1332,9 +1351,11 @@ class ExamShell(cmd.Cmd):
                     self._content_lines[idx] = new_ln
                     updates.append(f"\033[{screen_row};1H\033[K{new_ln}")
                 elif plain.startswith("You have ") and "remaining" in plain:
-                    role = "warn" if self._remaining_seconds() < 1800 else "ok"
+                    rem_s = self._remaining_seconds()
+                    role = "err" if rem_s < 900 else ("warn" if rem_s <= 3600 else "ok")
+                    hurry = " [HURRY]" if 0 < rem_s < 900 else ""
                     new_ln = clip_visible(
-                        f"You have {t.c(rem_human, role, 'bold')} remaining ({hms})",
+                        f"You have {t.c(rem_human, role, 'bold')} remaining ({hms}){hurry}",
                         w,
                     )
                     self._content_lines[idx] = new_ln
@@ -2211,8 +2232,11 @@ class ExamShell(cmd.Cmd):
             print("")
         print(f"Current local time: {local_clock_str}  (Elapsed: {elapsed_hms})")
         print(f"The end date for this exam is: {t.c(end_dt, 'info')}")
+        rem_s = self._remaining_seconds()
+        timer_role = "err" if rem_s < 900 else ("warn" if rem_s <= 3600 else "ok")
+        hurry_tag = f" {t.c('[HURRY]', 'err', 'bold')}" if 0 < rem_s < 900 else ""
         print(
-            f"You have {t.c(self._format_timer(), 'warn' if self._remaining_seconds() < 1800 else 'ok', 'bold')} remaining ({self._format_hms()})"
+            f"You have {t.c(self._format_timer(), timer_role, 'bold')} remaining ({self._format_hms()}){hurry_tag}"
         )
         if self.lifecycle_state == "expired":
             print(
@@ -2466,6 +2490,55 @@ class ExamShell(cmd.Cmd):
     def do_sub(self, arg: str) -> None:
         """Alias for `subject`."""
         self.do_subject(arg)
+
+    def do_s(self, arg: str) -> None:
+        """Shortcut for `status`."""
+        self.do_status(arg)
+
+    def do_g(self, arg: str) -> None:
+        """Shortcut for `grademe`."""
+        self.do_grademe(arg)
+
+    def do_t(self, arg: str) -> None:
+        """Shortcut for `trace`."""
+        self.do_trace(arg)
+
+    def do_vogsphere(self, arg: str) -> None:
+        """Inspect Vogsphere pushed commit status, unpushed changes, and 100 MB quota."""
+        t = self.theme
+        st = vogsphere_status_summary(self.vogsphere_dir, self.rendu_dir)
+        used_kb = st["repo_bytes"] // 1024
+        max_mb = VOGSPHERE_MAX_REPO_BYTES // (1024 * 1024)
+        quota_str = f"{used_kb} KB / {max_mb} MB"
+        quota_tag = (
+            t.c("OK", "ok", "bold")
+            if st["quota_ok"]
+            else t.c("EXCEEDED", "err", "bold")
+        )
+        head_s = (
+            f"{st['branch']} @ {st['head_short']}"
+            if st["has_commits"]
+            else "no pushed commits yet"
+        )
+        lines = [
+            f"  Repo  : {t.c(str(self.vogsphere_dir), 'info')}",
+            f"  Head  : {head_s}",
+            f"  Quota : {quota_str} [{quota_tag}]",
+            f"  Dirty : {len(st['dirty_files'])} uncommitted path(s) | Ahead: {st['unpushed_commits']} commit(s)",
+        ]
+        if st["dirty_files"] or st["unpushed_commits"] > 0:
+            lines.append(
+                t.c("  Hint  : git add . && git commit -m 'submit' && git push", "warn")
+            )
+        print(t.box_panel("VOGSPHERE STATUS", lines, border_color="primary"))
+
+    def do_vog(self, arg: str) -> None:
+        """Alias for `vogsphere`."""
+        self.do_vogsphere(arg)
+
+    def do_v(self, arg: str) -> None:
+        """Shortcut for `vogsphere`."""
+        self.do_vogsphere(arg)
 
     def _scaffold_current_assignment(self) -> Path:
         t = self.theme
@@ -3314,6 +3387,22 @@ class ExamShell(cmd.Cmd):
             "and that you didn't forget anything.",
             "If your assignment is wrong, you will stay on the same assignment at the same level.",
         ]
+        # Warn before spending an attempt if local edits were never committed or pushed to Vogsphere.
+        v_stat = vogsphere_status_summary(self.vogsphere_dir, self.rendu_dir)
+        slug_prefix = f"{self.current_assignment}/"
+        dirty_rel = [
+            d
+            for d in v_stat["dirty_files"]
+            if slug_prefix in d or d.endswith(self.current_assignment)
+        ]
+        if dirty_rel or v_stat["unpushed_commits"] > 0 or not v_stat["has_commits"]:
+            pre_lines.append(
+                "[!] WARNING: Uncommitted or unpushed work detected in rendu/; Vogsphere only grades pushed commits!"
+            )
+        if not v_stat["quota_ok"]:
+            pre_lines.append(
+                "[!] WARNING: Vogsphere repository exceeds 100 MB disk quota!"
+            )
         if is_interactive_tty() and self._viewport_active:
             try:
                 confirm = (
@@ -3385,14 +3474,17 @@ class ExamShell(cmd.Cmd):
                 else:
                     git_log_text = "No commits pushed to vogsphere bare repository."
 
-                # STRICT VOGSPHERE ENFORCEMENT: Do NOT fall back to unpushed local files in rendu/!
-                target_dir = (
-                    submit_path
-                    if (has_push and submit_path.exists())
-                    else (pushed_dir / "__missing_submission__")
-                )
-                if not has_push and target_dir.exists():
-                    shutil.rmtree(target_dir)
+                # Preserve the Vogsphere quota-exceeded sentinel rather than masking it as "Nothing turned in".
+                if not has_push and pushed_dir.name == "__quota_exceeded_vogsphere__":
+                    target_dir = pushed_dir
+                else:
+                    target_dir = (
+                        submit_path
+                        if (has_push and submit_path.exists())
+                        else (pushed_dir / "__missing_submission__")
+                    )
+                    if not has_push and target_dir.exists():
+                        shutil.rmtree(target_dir)
                 try:
                     result = grade_subject(
                         KIT_ROOT,
@@ -3663,6 +3755,7 @@ class ExamShell(cmd.Cmd):
                     "$> ./",
                     "$> diff",
                     "Diff ",
+                    "Mismatch at line ",
                     "Expected",
                     "Actual",
                     "Status :",

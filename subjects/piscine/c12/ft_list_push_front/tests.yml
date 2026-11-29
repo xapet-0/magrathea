@@ -16,7 +16,7 @@ fixed_tests:
   stdout: '123
 
     '
-- call: t_list c={"end",0}; t_list *l=&c; ft_list_push_front(&l,"start"); printf("%s->%s\n",(char*)l->data,(char*)l->next->data);
+- call: t_list c = {.data = "end", .next = 0}; t_list *l=&c; ft_list_push_front(&l,"start"); printf("%s->%s\n",(char*)l->data,(char*)l->next->data);
   name: ft_list_push_front_preserves_next
   stdout: 'start->end
 

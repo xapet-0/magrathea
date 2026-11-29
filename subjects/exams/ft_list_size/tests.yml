@@ -30,19 +30,19 @@ fixed_tests:
 
     '
 - name: test_06_six_nodes
-  call: t_list f={0,0},e={0,&f},d={0,&e},c={0,&d},b={0,&c},a={0,&b}; printf("%d\n",ft_list_size(&a))
+  call: t_list f = {.data = 0, .next = 0},e = {.data = 0, .next = &f},d = {.data = 0, .next = &e},c = {.data = 0, .next = &d},b = {.data = 0, .next = &c},a = {.data = 0, .next = &b}; printf("%d\n",ft_list_size(&a))
   tier: baseline
   stdout: '6
 
     '
 - name: test_07_null_data_nodes
-  call: t_list b={0,0},a={0,&b}; printf("%d\n",ft_list_size(&a))
+  call: t_list b = {.data = 0, .next = 0},a = {.data = 0, .next = &b}; printf("%d\n",ft_list_size(&a))
   tier: edge
   stdout: '2
 
     '
 - name: test_08_sublist_sizes
-  call: t_list c={0,0},b={0,&c},a={0,&b}; printf("%d:%d:%d\n",ft_list_size(&a),ft_list_size(&b),ft_list_size(&c))
+  call: t_list c = {.data = 0, .next = 0},b = {.data = 0, .next = &c},a = {.data = 0, .next = &b}; printf("%d:%d:%d\n",ft_list_size(&a),ft_list_size(&b),ft_list_size(&c))
   tier: edge
   stdout: '3:2:1
 

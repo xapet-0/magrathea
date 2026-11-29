@@ -636,6 +636,8 @@ class ThemeEngine:
                 code = "\033[1m"
             elif "\033[1m" not in code:
                 code = f"\033[1m{code}"
+        if "reverse" in styles and "\033[7m" not in code:
+            code = f"{code}\033[7m"
         return f"{code}{text}{self.palette.reset}"
 
     def set_theme(self, theme_name: str) -> bool:
@@ -922,26 +924,148 @@ class ThemeEngine:
             f"SUBJECT — {subject_id or '42 Assignment'}", styled, border_color="primary"
         )
 
+    def _highlight_diff_pair(self, minus_line: str, plus_line: str) -> tuple[str, str]:
+        """Highlight only changed intra-line spans after O(L) prefix/suffix trimming."""
+        a, b = minus_line[1:], plus_line[1:]
+        prefix = 0
+        min_len = min(len(a), len(b))
+        while prefix < min_len and a[prefix] == b[prefix]:
+            prefix += 1
+        suffix = 0
+        while (
+            suffix < (min_len - prefix)
+            and a[len(a) - 1 - suffix] == b[len(b) - 1 - suffix]
+        ):
+            suffix += 1
+        a_mid = a[prefix : len(a) - suffix]
+        b_mid = b[prefix : len(b) - suffix]
+        if len(a_mid) > 512 or len(b_mid) > 512:
+            return self.c(minus_line, "ko"), self.c(plus_line, "ok")
+
+        import difflib
+
+        m_parts = [self.c("-" + a[:prefix], "ko")]
+        p_parts = [self.c("+" + b[:prefix], "ok")]
+        for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(
+            None, a_mid, b_mid
+        ).get_opcodes():
+            if tag == "equal":
+                if i2 > i1:
+                    m_parts.append(self.c(a_mid[i1:i2], "ko"))
+                if j2 > j1:
+                    p_parts.append(self.c(b_mid[j1:j2], "ok"))
+            else:
+                if i2 > i1:
+                    m_parts.append(self.c(a_mid[i1:i2], "ko", "bold", "reverse"))
+                if j2 > j1:
+                    p_parts.append(self.c(b_mid[j1:j2], "ok", "bold", "reverse"))
+        if suffix:
+            m_parts.append(self.c(a[len(a) - suffix :], "ko"))
+            p_parts.append(self.c(b[len(b) - suffix :], "ok"))
+        return "".join(m_parts), "".join(p_parts)
+
+    def _format_diff_file_header(
+        self, line: str, role_tag: str, max_cols: int = 79
+    ) -> str:
+        """Clamp `--- ` / `+++ ` diff header with `(ACTUAL)`/`(EXPECTED)` to <= 79 cols."""
+        suffix = f"  ({role_tag})"
+        full = f"{line}{suffix}"
+        if visible_len(full) <= max_cols:
+            return full
+        prefix = line[:4] if line.startswith(("--- ", "+++ ")) else ""
+        has_dollar = line.endswith("$")
+        tail_marker = "$" if has_dollar else ""
+        budget = max_cols - len(prefix) - len(tail_marker) - len(suffix)
+        if budget <= 4:
+            return clip_visible(full, max_cols)
+        core = line[len(prefix) : (-1 if has_dollar else None)]
+        truncated_core = "..." + core[-(budget - 3) :] if len(core) > budget else core
+        return f"{prefix}{truncated_core}{tail_marker}{suffix}"
+
     def colorize_trace(self, trace_text: str) -> str:
-        """Apply diff and status colors to a grading trace."""
+        """Apply diff and status colors to a grading trace with intra-line emphasis."""
+        if not self.enabled or self.name == "plain":
+            return trace_text
         out: list[str] = []
-        for line in trace_text.splitlines():
+        minus_buf: list[str] = []
+        plus_buf: list[str] = []
+        minus_no_nl: list[str] = []
+        plus_no_nl: list[str] = []
+
+        def _flush_diff_block() -> None:
+            pair_count = min(len(minus_buf), len(plus_buf))
+            paired_minus: list[str] = []
+            paired_plus: list[str] = []
+            for idx in range(pair_count):
+                cm, cp = self._highlight_diff_pair(minus_buf[idx], plus_buf[idx])
+                paired_minus.append(cm)
+                paired_plus.append(cp)
+            out.extend(paired_minus)
+            for idx in range(pair_count, len(minus_buf)):
+                out.append(self.c(minus_buf[idx], "ko"))
+            for note in minus_no_nl:
+                out.append(self.c(note, "warn", "bold"))
+            out.extend(paired_plus)
+            for idx in range(pair_count, len(plus_buf)):
+                out.append(self.c(plus_buf[idx], "ok"))
+            for note in plus_no_nl:
+                out.append(self.c(note, "warn", "bold"))
+            minus_buf.clear()
+            plus_buf.clear()
+            minus_no_nl.clear()
+            plus_no_nl.clear()
+
+        for line in trace_text.split("\n"):
+            if line.startswith("-") and not line.startswith("---"):
+                if plus_buf or plus_no_nl:
+                    _flush_diff_block()
+                minus_buf.append(line)
+                continue
+            if line.startswith("+") and not line.startswith("+++"):
+                plus_buf.append(line)
+                continue
+            # Keep `\ No newline at end of file$` inside its diff hunk so preceding `-` lines
+            # stay paired with upcoming `+` lines for intra-line reverse highlighting.
+            if line.startswith("\\ No newline at end of file"):
+                if plus_buf:
+                    plus_no_nl.append(line)
+                    _flush_diff_block()
+                    continue
+                if minus_buf:
+                    minus_no_nl.append(line)
+                    continue
+            if minus_buf or plus_buf or minus_no_nl or plus_no_nl:
+                _flush_diff_block()
             if line.startswith("= ") and line.endswith("="):
-                out.append(self.primary(line))
+                if "Final grade: 100" in line:
+                    out.append(self.c(line, "ok", "bold"))
+                elif "Final grade: 0" in line or "Final grade: -42" in line:
+                    out.append(self.c(line, "err", "bold"))
+                else:
+                    out.append(self.c(line, "primary", "bold"))
             elif line.startswith("$> "):
-                out.append(self.cmd(line))
+                out.append(self.c(line, "accent"))
             elif line.startswith("--- "):
-                out.append(self.ko(line))
+                out.append(
+                    self.c(self._format_diff_file_header(line, "ACTUAL"), "ko", "bold")
+                )
             elif line.startswith("+++ "):
-                out.append(self.ok(line))
+                out.append(
+                    self.c(
+                        self._format_diff_file_header(line, "EXPECTED"), "ok", "bold"
+                    )
+                )
             elif line.startswith("@@ "):
                 out.append(self.secondary(line))
-            elif line.startswith("-"):
-                out.append(self.ko(line))
-            elif line.startswith("+"):
-                out.append(self.ok(line))
-            elif "Diff OK :D" in line or "Final grade: 100" in line or "OK :)" in line:
-                out.append(self.ok(line))
+            elif line.startswith("Mismatch at line "):
+                out.append(self.c(line, "warn", "bold"))
+            elif (
+                "Diff OK :D" in line
+                or line == "OK"
+                or line.endswith(": OK!")
+                or "OK :)" in line
+            ):
+                out.append(self.c(line, "ok", "bold"))
             elif any(
                 tok in line
                 for tok in (
@@ -954,13 +1078,16 @@ class ThemeEngine:
                     "Segmentation fault",
                     "Norme error",
                     "Nothing turned in",
+                    "Vogsphere quota exceeded",
                 )
-            ):
-                out.append(self.ko(line))
+            ) or line.startswith(">>>>>>>>>> FAILURE"):
+                out.append(self.c(line, "err", "bold"))
             elif line.startswith("[Moulinette") or line.startswith("[Strict Mode"):
                 out.append(self.warn(line))
             else:
                 out.append(line)
+        if minus_buf or plus_buf or minus_no_nl or plus_no_nl:
+            _flush_diff_block()
         return "\n".join(out)
 
     def colorize_code(self, code_text: str, show_lineno: bool = True) -> str:

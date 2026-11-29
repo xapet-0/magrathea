@@ -1,5 +1,5 @@
 Assignment name  : add_chelou.sh
-Turn-in directory: ex07/
+Turn-in directory: ex08/
 Expected files   : add_chelou.sh
 Allowed functions: None
 --------------------------------------------------------------------------------

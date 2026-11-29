@@ -21,31 +21,31 @@ fixed_tests:
 
     '
 - name: test_05_four_elements
-  call: t_list d={"4",0},c={"3",&d},b={"2",&c},a={"1",&b}; printf("%s\n",(char*)ft_list_last(&a)->data);
+  call: t_list d = {.data = "4", .next = 0},c = {.data = "3", .next = &d},b = {.data = "2", .next = &c},a = {.data = "1", .next = &b}; printf("%s\n",(char*)ft_list_last(&a)->data);
   tier: baseline
   stdout: '4
 
     '
 - name: test_06_five_elements
-  call: t_list e={"tail5",0},d={"4",&e},c={"3",&d},b={"2",&c},a={"1",&b}; printf("%s\n",(char*)ft_list_last(&a)->data);
+  call: t_list e = {.data = "tail5", .next = 0},d = {.data = "4", .next = &e},c = {.data = "3", .next = &d},b = {.data = "2", .next = &c},a = {.data = "1", .next = &b}; printf("%s\n",(char*)ft_list_last(&a)->data);
   tier: baseline
   stdout: 'tail5
 
     '
 - name: test_07_last_has_null_data
-  call: t_list b={NULL,0},a={"head",&b}; t_list *r=ft_list_last(&a); printf("%d:%d\n",r==&b,r->data==NULL);
+  call: t_list b = {.data = NULL, .next = 0},a = {.data = "head", .next = &b}; t_list *r=ft_list_last(&a); printf("%d:%d\n",r==&b,r->data==NULL);
   tier: edge
   stdout: '1:1
 
     '
 - name: test_08_last_next_is_null
-  call: t_list c={"c",0},b={"b",&c},a={"a",&b}; t_list *r=ft_list_last(&a); printf("%d\n",r->next==NULL);
+  call: t_list c = {.data = "c", .next = 0},b = {.data = "b", .next = &c},a = {.data = "a", .next = &b}; t_list *r=ft_list_last(&a); printf("%d\n",r->next==NULL);
   tier: edge
   stdout: '1
 
     '
 - name: test_09_pointer_identity_single
-  call: t_list a={"x",0}; printf("%d\n",ft_list_last(&a)==&a);
+  call: t_list a = {.data = "x", .next = 0}; printf("%d\n",ft_list_last(&a)==&a);
   tier: edge
   stdout: '1
 

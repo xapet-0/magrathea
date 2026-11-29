@@ -1,0 +1,6 @@
+id: bsq
+display_name: C Piscine BSQ
+exercises:
+- ex: ex00
+  subject_id: piscine/rush_bsq/bsq
+  xp: 505

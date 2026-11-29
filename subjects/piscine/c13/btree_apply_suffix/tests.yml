@@ -1,5 +1,5 @@
 fixed_tests:
-- call: t_btree l={"L",0,0}; t_btree r={"R",0,0}; t_btree root={"C",&l,&r}; btree_apply_suffix(&root,dt_print);
+- call: t_btree l = {.item = "L", .left = 0, .right = 0}; t_btree r = {.item = "R", .left = 0, .right = 0}; t_btree root = {.item = "C", .left = &l, .right = &r}; btree_apply_suffix(&root,dt_print);
     printf("\n");
   name: pool_btree_apply_suffix_T01
   stdout: 'LRC
@@ -10,54 +10,54 @@ fixed_tests:
   stdout: 'NULL_OK
 
     '
-- call: t_btree root={"root",0,0}; btree_apply_suffix(&root,dt_print); printf("\n");
+- call: t_btree root = {.item = "root", .left = 0, .right = 0}; btree_apply_suffix(&root,dt_print); printf("\n");
   name: btree_apply_suffix_single_node
   stdout: 'root
 
     '
-- call: t_btree ll={"1",0,0}; t_btree lr={"2",0,0}; t_btree l={"3",&ll,&lr}; t_btree
-    r={"4",0,0}; t_btree root={"5",&l,&r}; btree_apply_suffix(&root,dt_print); printf("\n");
+- call: t_btree ll = {.item = "1", .left = 0, .right = 0}; t_btree lr = {.item = "2", .left = 0, .right = 0}; t_btree l = {.item = "3", .left = &ll, .right = &lr}; t_btree
+    r = {.item = "4", .left = 0, .right = 0}; t_btree root = {.item = "5", .left = &l, .right = &r}; btree_apply_suffix(&root,dt_print); printf("\n");
   name: btree_apply_suffix_three_level_full
   stdout: '12345
 
     '
 - name: test_05_unbalanced_left
-  call: t_btree ll={"LL",0,0}; t_btree l={"L",&ll,0}; t_btree root={"C",&l,0}; btree_apply_suffix(&root,dt_print);
+  call: t_btree ll = {.item = "LL", .left = 0, .right = 0}; t_btree l = {.item = "L", .left = &ll, .right = 0}; t_btree root = {.item = "C", .left = &l, .right = 0}; btree_apply_suffix(&root,dt_print);
     printf("\n");
   tier: edge
   stdout: 'LLLC
 
     '
 - name: test_06_unbalanced_right
-  call: t_btree rr={"RR",0,0}; t_btree r={"R",0,&rr}; t_btree root={"C",0,&r}; btree_apply_suffix(&root,dt_print);
+  call: t_btree rr = {.item = "RR", .left = 0, .right = 0}; t_btree r = {.item = "R", .left = 0, .right = &rr}; t_btree root = {.item = "C", .left = 0, .right = &r}; btree_apply_suffix(&root,dt_print);
     printf("\n");
   tier: edge
   stdout: 'RRRC
 
     '
 - name: test_07_left_child_only
-  call: t_btree l={"L",0,0}; t_btree root={"C",&l,0}; btree_apply_suffix(&root,dt_print);
+  call: t_btree l = {.item = "L", .left = 0, .right = 0}; t_btree root = {.item = "C", .left = &l, .right = 0}; btree_apply_suffix(&root,dt_print);
     printf("\n");
   tier: baseline
   stdout: 'LC
 
     '
 - name: test_08_right_child_only
-  call: t_btree r={"R",0,0}; t_btree root={"C",0,&r}; btree_apply_suffix(&root,dt_print);
+  call: t_btree r = {.item = "R", .left = 0, .right = 0}; t_btree root = {.item = "C", .left = 0, .right = &r}; btree_apply_suffix(&root,dt_print);
     printf("\n");
   tier: baseline
   stdout: 'RC
 
     '
 - name: test_09_full_seven_nodes
-  call: t_btree n1={"1",0,0},n2={"2",0,0},n4={"4",0,0},n5={"5",0,0},n3={"3",&n1,&n2},n6={"6",&n4,&n5},n7={"7",&n3,&n6};
+  call: t_btree n1 = {.item = "1", .left = 0, .right = 0},n2 = {.item = "2", .left = 0, .right = 0},n4 = {.item = "4", .left = 0, .right = 0},n5 = {.item = "5", .left = 0, .right = 0},n3 = {.item = "3", .left = &n1, .right = &n2},n6 = {.item = "6", .left = &n4, .right = &n5},n7 = {.item = "7", .left = &n3, .right = &n6};
     btree_apply_suffix(&n7,dt_print); printf("\n");
   tier: stress
   stdout: '1234567
 
     '
 - name: test_10_zigzag_tree
-  call: t_btree d={"D",0,0},c={"C",&d,0},b={"B",0,&c},a={"A",&b,0}; btree_apply_suffix(&a,dt_print);
+  call: t_btree d = {.item = "D", .left = 0, .right = 0},c = {.item = "C", .left = &d, .right = 0},b = {.item = "B", .left = 0, .right = &c},a = {.item = "A", .left = &b, .right = 0}; btree_apply_suffix(&a,dt_print);
     printf("\n");
   tier: edge
   stdout: 'DCBA

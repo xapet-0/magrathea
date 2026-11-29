@@ -1,5 +1,5 @@
 Assignment name  : special_filename_MaRViN
-Turn-in directory: ex04/
+Turn-in directory: ex05/
 Expected files   : "\?$*'MaRViN'*$?\"
 Allowed functions: None
 --------------------------------------------------------------------------------

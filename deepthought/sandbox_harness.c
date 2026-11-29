@@ -13,7 +13,9 @@
 /*     unit-test linking (DT_UNIT_TEST_MODE) with libgcov flush before _exit  */
 /* ************************************************************************** */
 
+#ifndef _GNU_SOURCE
 #define _GNU_SOURCE
+#endif
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -26,6 +28,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#ifdef __APPLE__
+#include <crt_externs.h>
+#endif
 
 #ifndef DT_ARENA_EXTERNAL_LINK
 #if defined(__has_include)
@@ -123,7 +128,7 @@ static inline void dt_unlock(void)
 	__atomic_clear(&g_dt_lock, __ATOMIC_RELEASE);
 }
 
-#ifdef DT_UNIT_TEST_MODE
+#if defined(DT_UNIT_TEST_MODE) || defined(DT_DARWIN_INTERPOSE)
 static void *__real_malloc(size_t size)
 {
 	return (malloc(size));
@@ -154,7 +159,11 @@ static void __real__Exit(int status) __attribute__((noreturn));
 static void __real_exit(int status)
 {
 	dt_cov_flush_before_exit();
+#ifdef DT_DARWIN_INTERPOSE
+	exit(status);
+#else
 	_exit(status);
+#endif
 }
 static void __real__exit(int status)
 {
@@ -183,7 +192,18 @@ static void dt_terminate_with_code(int code)
 {
 	fflush(stderr);
 	dt_cov_flush_before_exit();
+#ifdef __APPLE__
+	/* DYLD interposition calls original exit hooks directly; use _exit
+	 * after cleanup. */
+#ifdef DT_DARWIN_INTERPOSE
+	(void)dt_cov_flush_before_exit;
+	_exit(code);
+#else
 	__real__exit(code);
+#endif
+#else
+	__real__exit(code);
+#endif
 }
 
 static void dt_ensure_harness_arena_locked(void)
@@ -329,61 +349,91 @@ static size_t dt_hash_ptr(const void *p)
 	return (size_t)(v & (DT_HASH_BUCKETS - 1));
 }
 
-static const char *dt_proc_environ_get(const char *key, char *buf,
-					 size_t cap)
+static const char *dt_scan_envp(char *const *envp, const char *key, char *buf,
+				size_t cap)
+{
+	if (!envp || !key || !*key || !buf || cap == 0)
+		return (NULL);
+	size_t key_len = strlen(key);
+	for (size_t i = 0; envp[i] != NULL; i++) {
+		const char *entry = envp[i];
+		if (strncmp(entry, key, key_len) == 0 &&
+		    entry[key_len] == '=') {
+			size_t copy_len = strlen(entry + key_len + 1);
+			if (copy_len >= cap)
+				copy_len = cap - 1;
+			memcpy(buf, entry + key_len + 1, copy_len);
+			buf[copy_len] = '\0';
+			return (buf);
+		}
+	}
+	return (NULL);
+}
+
+static const char *dt_proc_environ_get(const char *key, char *buf, size_t cap)
 {
 	if (!key || !*key || !buf || cap == 0)
 		return (NULL);
+#ifdef __APPLE__
+	/* macOS lacks /proc/self/environ; scan _NSGetEnviron() without heap
+	 * allocation. */
+	return (dt_scan_envp(*_NSGetEnviron(), key, buf, cap));
+#else
+#ifdef __linux__
 	int fd = open("/proc/self/environ", O_RDONLY);
-	if (fd < 0)
-		return (NULL);
-	size_t key_len = strlen(key);
-	char chunk[512];
-	size_t k_idx = 0;
-	int match = 1;
-	int in_value = 0;
-	size_t v_idx = 0;
-	ssize_t n;
-	while ((n = __real_read(fd, chunk, sizeof(chunk))) > 0) {
-		for (ssize_t i = 0; i < n; i++) {
-			char ch = chunk[i];
-			if (ch == '\0') {
-				if (in_value && match) {
-					buf[v_idx] = '\0';
-					close(fd);
-					return (buf);
-				}
-				k_idx = 0;
-				match = 1;
-				in_value = 0;
-				v_idx = 0;
-				continue;
-			}
-			if (!in_value) {
-				if (ch == '=') {
-					if (k_idx != key_len)
-						match = 0;
-					in_value = 1;
-				} else if (match) {
-					if (k_idx < key_len &&
-					    ch == key[k_idx]) {
-						k_idx++;
-					} else {
-						match = 0;
+	if (fd >= 0) {
+		size_t key_len = strlen(key);
+		char chunk[512];
+		size_t k_idx = 0;
+		int match = 1;
+		int in_value = 0;
+		size_t v_idx = 0;
+		ssize_t n;
+		while ((n = __real_read(fd, chunk, sizeof(chunk))) > 0) {
+			for (ssize_t i = 0; i < n; i++) {
+				char ch = chunk[i];
+				if (ch == '\0') {
+					if (in_value && match) {
+						buf[v_idx] = '\0';
+						close(fd);
+						return (buf);
 					}
+					k_idx = 0;
+					match = 1;
+					in_value = 0;
+					v_idx = 0;
+					continue;
 				}
-			} else if (match) {
-				if (v_idx + 1 < cap)
-					buf[v_idx++] = ch;
+				if (!in_value) {
+					if (ch == '=') {
+						if (k_idx != key_len)
+							match = 0;
+						in_value = 1;
+					} else if (match) {
+						if (k_idx < key_len &&
+						    ch == key[k_idx]) {
+							k_idx++;
+						} else {
+							match = 0;
+						}
+					}
+				} else if (match) {
+					if (v_idx + 1 < cap)
+						buf[v_idx++] = ch;
+				}
 			}
 		}
+		close(fd);
+		if (in_value && match) {
+			buf[v_idx] = '\0';
+			return (buf);
+		}
+		return (NULL);
 	}
-	close(fd);
-	if (in_value && match) {
-		buf[v_idx] = '\0';
-		return (buf);
-	}
-	return (NULL);
+#endif
+	extern char **environ;
+	return (dt_scan_envp(environ, key, buf, cap));
+#endif
 }
 
 static const char *dt_read_env_or_proc(const char *key, char *buf, size_t cap)
@@ -420,9 +470,8 @@ static void dt_init_env_locked(void)
 		return;
 	}
 	if (g_fail_at <= 0) {
-		const char *env_fail =
-		    dt_read_env_or_proc("DT_FAIL_MALLOC_AT", env_buf,
-					sizeof(env_buf));
+		const char *env_fail = dt_read_env_or_proc(
+		    "DT_FAIL_MALLOC_AT", env_buf, sizeof(env_buf));
 		int new_fail = 0;
 		if (env_fail && *env_fail) {
 			char *endp = NULL;
@@ -441,21 +490,18 @@ static void dt_init_env_locked(void)
 			g_fail_at = 0;
 	}
 	if (g_chunk_read == -1) {
-		const char *env_chunk =
-		    dt_read_env_or_proc("DT_CHUNK_READ", env_buf,
-					sizeof(env_buf));
+		const char *env_chunk = dt_read_env_or_proc(
+		    "DT_CHUNK_READ", env_buf, sizeof(env_buf));
 		g_chunk_read =
 		    (env_chunk && strcmp(env_chunk, "1") == 0) ? 1 : 0;
 	}
 	if (g_check_leaks == -1) {
-		const char *env_leaks =
-		    dt_read_env_or_proc("DT_CHECK_LEAKS", env_buf,
-					sizeof(env_buf));
+		const char *env_leaks = dt_read_env_or_proc(
+		    "DT_CHECK_LEAKS", env_buf, sizeof(env_buf));
 		g_check_leaks =
 		    (env_leaks && strcmp(env_leaks, "1") == 0) ? 1 : 0;
-		const char *env_max =
-		    dt_read_env_or_proc("DT_MAX_ALLOCS", env_buf,
-					sizeof(env_buf));
+		const char *env_max = dt_read_env_or_proc(
+		    "DT_MAX_ALLOCS", env_buf, sizeof(env_buf));
 		if (env_max && *env_max) {
 			char *endp = NULL;
 			int saved_errno = errno;
@@ -466,12 +512,15 @@ static void dt_init_env_locked(void)
 				g_max_allocs = (size_t)mv;
 			errno = saved_errno;
 		}
-		const char *stats_env =
-		    dt_read_env_or_proc("DT_ARENA_STATS_FILE", env_buf,
-					sizeof(env_buf));
-		if (stats_env && *stats_env &&
-		    strlen(stats_env) < sizeof(g_arena_stats_file)) {
-			strcpy(g_arena_stats_file, stats_env);
+		const char *stats_env = dt_read_env_or_proc(
+		    "DT_ARENA_STATS_FILE", env_buf, sizeof(env_buf));
+		if (stats_env && *stats_env) {
+			size_t stats_len = strlen(stats_env);
+
+			if (stats_len < sizeof(g_arena_stats_file)) {
+				memcpy(g_arena_stats_file, stats_env,
+				       stats_len + 1);
+			}
 		}
 	}
 	g_env_initialized = 1;
@@ -521,9 +570,9 @@ __attribute__((constructor(101))) static void dt_constructor_init(void)
 static void dt_emit_arena_telemetry_locked(int leaked_blocks,
 					   size_t leaked_bytes)
 {
-	const char *stats_file =
-	    g_arena_stats_file[0] ? g_arena_stats_file
-				  : getenv("DT_ARENA_STATS_FILE");
+	const char *stats_file = g_arena_stats_file[0]
+				     ? g_arena_stats_file
+				     : getenv("DT_ARENA_STATS_FILE");
 	if (!stats_file || !*stats_file || !g_harness_arena_ready)
 		return;
 	dt_arena_stats_t st;
@@ -655,7 +704,8 @@ static t_alloc_node *dt_acquire_node_locked(void *raw_to_free_on_fail)
 		g_total_tracked++;
 		return (n);
 	}
-	/* Reclaim stale inactive nodes before growing arena slabs when churn accumulates */
+	/* Reclaim stale inactive nodes before growing arena slabs when churn
+	 * accumulates */
 	size_t retain_cap = (g_max_allocs < 4096U) ? g_max_allocs : 4096U;
 	if (g_inactive_nodes >= retain_cap &&
 	    dt_reclaim_inactive_nodes_locked(DT_SLAB_NODES) > 0 &&
@@ -1010,7 +1060,8 @@ static void dt_audit_memory_leaks(void)
 		dt_arena_destroy(&g_harness_arena);
 		g_harness_arena_ready = 0;
 	}
-	int fail_leak = (g_exit_status == 0 && g_check_leaks && leaked_blocks > 0);
+	int fail_leak =
+	    (g_exit_status == 0 && g_check_leaks && leaked_blocks > 0);
 	g_in_hook = 0;
 	dt_unlock();
 	if (fail_leak) {
@@ -1053,6 +1104,30 @@ __attribute__((destructor)) static void dt_destructor_audit(void)
 {
 	dt_audit_memory_leaks();
 }
+#endif
+
+#if defined(__APPLE__) && defined(DT_DARWIN_INTERPOSE)
+typedef struct s_dt_interpose {
+	const void *replacement;
+	const void *replacee;
+} t_dt_interpose;
+
+#define DT_INTERPOSE_ENTRY(_rep, _orig)                                        \
+	__attribute__((                                                        \
+	    used, section("__DATA,__interpose"))) static const t_dt_interpose  \
+	    dt_interpose_slot_##_orig = {(const void *)(_rep),                 \
+					 (const void *)(_orig)}
+
+DT_INTERPOSE_ENTRY(__wrap_malloc, malloc);
+DT_INTERPOSE_ENTRY(__wrap_calloc, calloc);
+DT_INTERPOSE_ENTRY(__wrap_realloc, realloc);
+DT_INTERPOSE_ENTRY(__wrap_free, free);
+DT_INTERPOSE_ENTRY(__wrap_strdup, strdup);
+DT_INTERPOSE_ENTRY(__wrap_strndup, strndup);
+DT_INTERPOSE_ENTRY(__wrap_read, read);
+DT_INTERPOSE_ENTRY(__wrap_exit, exit);
+DT_INTERPOSE_ENTRY(__wrap__exit, _exit);
+DT_INTERPOSE_ENTRY(__wrap__Exit, _Exit);
 #endif
 
 #endif

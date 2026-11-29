@@ -1,5 +1,5 @@
 Assignment name  : find_sh.sh
-Turn-in directory: ex01/
+Turn-in directory: ex02/
 Expected files   : find_sh.sh
 Allowed functions: None
 --------------------------------------------------------------------------------

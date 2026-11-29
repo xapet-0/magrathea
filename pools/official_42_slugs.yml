@@ -1,6 +1,10 @@
 piscine:
   c-piscine-shell-00: shell00
   c-piscine-shell-01: shell01
+  sh00: shell00
+  sh01: shell01
+  shell_00: shell00
+  shell_01: shell01
   c-piscine-c-00: c00
   c-piscine-c-01: c01
   c-piscine-c-02: c02
@@ -15,6 +19,13 @@ piscine:
   c-piscine-c-11: c11
   c-piscine-c-12: c12
   c-piscine-c-13: c13
+  c-piscine-rush-00: rush00
+  c-piscine-rush-01: rush01
+  c-piscine-rush-02: rush02
+  c-piscine-bsq: bsq
+  rush-00: rush00
+  rush-01: rush01
+  rush-02: rush02
   c-piscine-reloaded: piscine_reloaded
   c-piscine-day-09: day09
 exams:

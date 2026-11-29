@@ -11,6 +11,7 @@ core.[0-9]*
 
 # Ignore compiled shared libraries
 *.so
+*.dylib
 
 # Editor and OS Artifacts
 *~
@@ -42,3 +43,6 @@ AGENTS.md
 .aiignore
 .pytest_cache/
 .ruff_cache/
+
+# Reference archives and external repos for offline analysis
+/mull/

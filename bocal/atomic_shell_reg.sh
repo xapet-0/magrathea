@@ -36,9 +36,10 @@ if ! grep -q -F -x -- "$new_shell" "$tmp_file"; then
     printf "%s\n" "$new_shell" >>"$tmp_file"
 fi
 
-if ! chmod --reference="$db_file" -- "$tmp_file" 2>/dev/null; then
-    chmod 0644 -- "$tmp_file"
-fi
+# Preserve database file permissions across GNU and BSD/macOS stat variants.
+orig_mode="$(stat -c '%a' -- "$db_file" 2>/dev/null ||
+    stat -f '%Lp' -- "$db_file" 2>/dev/null || printf '0644')"
+chmod "$orig_mode" -- "$tmp_file"
 mv -f -- "$tmp_file" "$db_file"
 created_lock=0
 trap - EXIT INT TERM

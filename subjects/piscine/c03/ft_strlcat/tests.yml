@@ -55,7 +55,55 @@ fixed_tests:
   stdout: '0:
 
     '
+- name: test_11_empty_dst_size_1
+  call: 'char d[8] = ""; d[1] = ''Z''; printf("%u:%s:%c\n", ft_strlcat(d, "abcdef",
+    1), d, d[1]);'
+  tier: edge
+  stdout: '6::Z
+
+    '
+- name: test_12_truncation_canary_guard
+  call: 'char d[16] = "42"; d[6] = ''K''; printf("%u:%s:%c\n", ft_strlcat(d, "school",
+    6), d, d[6]);'
+  tier: edge
+  stdout: '8:42sch:K
+
+    '
+- name: test_13_chained_strlcat_calls
+  call: 'char d[12] = ""; unsigned int r1 = ft_strlcat(d, "13", 12); unsigned int r2
+    = ft_strlcat(d, "37", 12); unsigned int r3 = ft_strlcat(d, "_pool_42", 12); printf("%u:%u:%u:%s\n",
+    r1, r2, r3, d);'
+  tier: stress
+  stdout: '2:4:12:1337_pool_4
+
+    '
+- name: test_14_single_char_fit_and_trunc
+  call: 'char d1[4] = "a"; char d2[4] = "a"; printf("%u:%s|%u:%s\n", ft_strlcat(d1,
+    "b", 3), d1, ft_strlcat(d2, "bc", 3), d2);'
+  tier: edge
+  stdout: '2:ab|3:ab
+
+    '
+- name: test_15_size_smaller_than_dst_preserves_buffer
+  call: 'char d[16] = "magrathea"; printf("%u:%s\n", ft_strlcat(d, "!", 4), d);'
+  tier: edge
+  stdout: '5:magrathea
+
+    '
+- name: test_16_large_size_full_append
+  call: 'char d[64] = "Piscine "; printf("%u:%s\n", ft_strlcat(d, "C03 ex05 ft_strlcat",
+    64), d);'
+  tier: baseline
+  stdout: '27:Piscine C03 ex05 ft_strlcat
+
+    '
 mode: c_function
-subject_examples: []
+subject_examples:
+- id: subj_ex_01
+  origin: subject.en.txt (contract specification)
+  command: eval ft_strlcat
+  args: []
+  expected: Conform to subject.en.txt prototype and output specification
+  cat_e: false
 folder_examples: []
 near_examples: []

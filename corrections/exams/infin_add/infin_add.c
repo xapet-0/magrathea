@@ -22,6 +22,8 @@ int main(int ac, char **av)
     while (b[0] == '0' && b[1]) b++;
     int la = slen(a), lb = slen(b);
     char *res = malloc((la > lb ? la : lb) + 4);
+    if (!res)
+        return 1;
     int k = 0, sign = 1;
     if (sa == sb) {
         sign = sa;

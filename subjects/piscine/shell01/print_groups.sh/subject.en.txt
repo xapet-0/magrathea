@@ -1,5 +1,5 @@
 Assignment name  : print_groups.sh
-Turn-in directory: ex00/
+Turn-in directory: ex01/
 Expected files   : print_groups.sh
 Allowed functions: None
 --------------------------------------------------------------------------------

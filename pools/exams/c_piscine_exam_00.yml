@@ -5,70 +5,53 @@ levels:
 - level: 0
   points: 20
   candidates:
-  - aff_a
-  - aff_first_param
-  - aff_last_param
-  - aff_z
-  - ft_countdown
-  - ft_print_numbers
-  - ft_putstr
-  - ft_strcpy
-  - ft_strlen
-  - ft_swap
+  - only_a
+  - only_z
+  - maff_alpha
+  - maff_revalpha
   - hello
+  - ft_print_numbers
+  - ft_countdown
 - level: 1
   points: 20
   candidates:
-  - maff_alpha
-  - maff_revalpha
-  - only_a
-  - only_z
-  - rev_print
-  - active_bits
-  - add_binary
-  - add_complex
-  - alpha_index_case
-  - alt_case
-  - antidote
+  - aff_a
+  - aff_z
+  - aff_first_param
+  - aff_last_param
+  - ft_strlen
+  - ft_swap
+  - ft_putstr
 - level: 2
   points: 20
   candidates:
-  - ascii_character
-  - ascii_character_v2
-  - base16
-  - biggest_pal
-  - binary_to_decimal
-  - brackets
-  - brainfuck
+  - ft_strcpy
+  - rev_print
+  - repeat_alpha
+  - first_word
+  - fizzbuzz
   - buzzfizz
   - bzero
-  - capitalize
 - level: 3
   points: 20
   candidates:
-  - circle_perimeter
-  - collatz_conjecture
-  - compact
-  - count_alen
-  - count_alpha
-  - count_digits_sh
-  - count_letters
-  - count_of_2
-  - count_words
-  - count_words_exam
+  - rot_13
+  - rotone
+  - ulstr
+  - search_and_replace
+  - ft_strcmp
+  - ft_strdup
+  - capitalize
 - level: 4
   points: 20
   candidates:
-  - decimal_to_binary
-  - digit_root
-  - digit_sum
-  - epur_str_sh
-  - equation
-  - eval_expr
-  - even
-  - factorial_number
-  - find_pivot
-  - first_last_char
+  - alpha_mirror
+  - ft_atoi
+  - last_word
+  - do_op
+  - inter
+  - union
+  - wdmatch
 pool_group: piscine
 rank_order: 2
 prerequisites: []

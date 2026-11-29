@@ -886,10 +886,12 @@ def _evaluate_shell_inside_workdir(
                 trace + ["exo2.tar is not a valid tar archive."],
             )
         with tarfile.open(tar_file, "r:*") as tf:
+            # Skip macOS bsdtar AppleDouble `._*` sidecar entries while keeping path checks intact.
             by_name = {
                 m.name.lstrip("./").rstrip("/"): m
                 for m in tf.getmembers()
                 if m.name.lstrip("./")
+                and not Path(m.name.lstrip("./")).name.startswith("._")
             }
             req = {
                 "test0": ("dir", 0o715, None),
@@ -1284,6 +1286,7 @@ def _evaluate_shell_inside_workdir(
         case_env = {
             **base_env,
             "DT_SANDBOX_IFCONFIG": "1",
+            "COPYFILE_DISABLE": "1",
             **{k: str(v) for k, v in ft_env.items()},
         }
         run_cwd = case_work

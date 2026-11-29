@@ -12,11 +12,13 @@ Implements:
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 
 # NOTE: memcpy, memmove, memset, and *scanf are intentionally EXCLUDED from
 # INTRINSIC_SYMBOLS so that calling them without permission is caught (GRD-007).
@@ -27,6 +29,13 @@ INTRINSIC_SYMBOLS = {
     "__stdin",
     "__stdout",
     "__stderr",
+    "__stdinp",
+    "___stdinp",
+    "__stdoutp",
+    "___stdoutp",
+    "__stderrp",
+    "___stderrp",
+    "_IO_stdin_used",
     "___stack_chk_fail",
     "__stack_chk_fail",
     "_stack_chk_fail",
@@ -58,7 +67,10 @@ INTRINSIC_SYMBOLS = {
     "__dso_handle",
     "__TMC_END__",
     "__data_start",
+    "data_start",
     "__bss_start",
+    "_edata",
+    "_end",
     # GCC -ftrapv signed integer overflow runtime helpers
     "__addvsi3",
     "__subvsi3",
@@ -114,8 +126,17 @@ GLIBC_ALIAS_MAP = {
     "__close": "close",
     "__errno_location": "errno",
     "__error": "errno",
+    "___error": "errno",
     "__xpg_basename": "basename",
     "xpg_basename": "basename",
+    "_DefaultRuneLocale": "isalpha",
+    "__DefaultRuneLocale": "isalpha",
+    "__maskrune": "isalpha",
+    "___maskrune": "isalpha",
+    "__tolower": "tolower",
+    "___tolower": "tolower",
+    "__toupper": "toupper",
+    "___toupper": "toupper",
 }
 
 MAX_SOURCE_FILE_BYTES = 1_048_576
@@ -228,30 +249,340 @@ def strip_c_comments_and_strings(text: str) -> str:
     return pattern.sub(" ", spliced)
 
 
-def has_main_definition(file_path: Path) -> bool:
-    """Return True if C source file defines a main() entrypoint."""
+_PP_TOKEN_RE = re.compile(
+    r"\s*(?:"
+    r"(?P<char>'(?:\\.|[^'\\])*')"
+    r"|(?P<hex>0[xX][0-9a-fA-F]+[uUlL]*)"
+    r"|(?P<dec>[0-9]+[uUlL]*)"
+    r"|(?P<op>\|\||&&|<<|>>|<=|>=|==|!=|[()!~+\-*/%<>&^|?:])"
+    r"|(?P<ident>[A-Za-z_]\w*)"
+    r")"
+)
+
+
+def _tokenize_pp_expr(expr: str) -> list[tuple[str, str]]:
+    """Tokenize an ISO C #if expression in O(M) for recursive-descent evaluation."""
+    tokens: list[tuple[str, str]] = []
+    pos = 0
+    while pos < len(expr):
+        m = _PP_TOKEN_RE.match(expr, pos)
+        if not m:
+            if expr[pos].isspace():
+                pos += 1
+                continue
+            return []
+        pos = m.end()
+        kind = m.lastgroup or ""
+        tokens.append((kind, m.group(kind)))
+    return tokens
+
+
+def _parse_pp_int(tok_kind: str, tok_val: str) -> int:
+    """Decode an integer or character literal token into a Python int."""
+    if tok_kind == "char":
+        inner = tok_val[1:-1]
+        if inner.startswith("\\") and len(inner) >= 2:
+            esc = {"n": 10, "t": 9, "r": 13, "0": 0, "\\": 92, "'": 39, '"': 34}
+            return esc.get(inner[1], ord(inner[1]))
+        return ord(inner[0]) if inner else 0
+    cleaned = tok_val.rstrip("uUlL")
+    try:
+        return int(cleaned, 0)
+    except ValueError:
+        return 0
+
+
+def _eval_preproc_expr(expr: str, defined: dict[str, int]) -> bool:
+    """Evaluate an ISO C §6.10.1 preprocessor constant expression in O(M).
+
+    Because missing local headers can cause `cc -E` to fail, fallback `#if`
+    filtering must evaluate `0`, `(0)`, `defined(TEST)`, and undefined macros
+    faithfully so test-only `main()` blocks are excluded.
+    """
+    tokens = _tokenize_pp_expr(expr)
+    if not tokens:
+        return False
+    cursor = [0]
+
+    def peek() -> tuple[str, str] | None:
+        """Return the next preprocessor token without advancing."""
+        return tokens[cursor[0]] if cursor[0] < len(tokens) else None
+
+    def advance() -> tuple[str, str]:
+        """Consume and return the current preprocessor token."""
+        tok = tokens[cursor[0]]
+        cursor[0] += 1
+        return tok
+
+    def match_op(op: str) -> bool:
+        """Consume `op` if it matches the next operator token."""
+        tok = peek()
+        if tok and tok[0] == "op" and tok[1] == op:
+            cursor[0] += 1
+            return True
+        return False
+
+    def parse_ternary() -> int:
+        """Evaluate ternary `cond ? a : b` expressions."""
+        cond = parse_or()
+        if match_op("?"):
+            t_val = parse_ternary()
+            match_op(":")
+            f_val = parse_ternary()
+            return t_val if cond else f_val
+        return cond
+
+    def parse_or() -> int:
+        """Evaluate logical OR `||` expressions."""
+        val = parse_and()
+        while match_op("||"):
+            rhs = parse_and()
+            val = 1 if (val or rhs) else 0
+        return val
+
+    def parse_and() -> int:
+        """Evaluate logical AND `&&` expressions."""
+        val = parse_bitor()
+        while match_op("&&"):
+            rhs = parse_bitor()
+            val = 1 if (val and rhs) else 0
+        return val
+
+    def parse_bitor() -> int:
+        """Evaluate bitwise OR `|` expressions."""
+        val = parse_bitxor()
+        while match_op("|"):
+            val |= parse_bitxor()
+        return val
+
+    def parse_bitxor() -> int:
+        """Evaluate bitwise XOR `^` expressions."""
+        val = parse_bitand()
+        while match_op("^"):
+            val ^= parse_bitand()
+        return val
+
+    def parse_bitand() -> int:
+        """Evaluate bitwise AND `&` expressions."""
+        val = parse_eq()
+        while match_op("&"):
+            val &= parse_eq()
+        return val
+
+    def parse_eq() -> int:
+        """Evaluate equality `==` and `!=` expressions."""
+        val = parse_rel()
+        while True:
+            if match_op("=="):
+                val = 1 if val == parse_rel() else 0
+            elif match_op("!="):
+                val = 1 if val != parse_rel() else 0
+            else:
+                return val
+
+    def parse_rel() -> int:
+        """Evaluate relational comparison expressions."""
+        val = parse_shift()
+        while True:
+            if match_op("<"):
+                val = 1 if val < parse_shift() else 0
+            elif match_op("<="):
+                val = 1 if val <= parse_shift() else 0
+            elif match_op(">"):
+                val = 1 if val > parse_shift() else 0
+            elif match_op(">="):
+                val = 1 if val >= parse_shift() else 0
+            else:
+                return val
+
+    def parse_shift() -> int:
+        """Evaluate bit-shift `<<` and `>>` expressions."""
+        val = parse_add()
+        while True:
+            if match_op("<<"):
+                val <<= max(0, min(63, parse_add()))
+            elif match_op(">>"):
+                val >>= max(0, min(63, parse_add()))
+            else:
+                return val
+
+    def parse_add() -> int:
+        """Evaluate additive `+` and `-` expressions."""
+        val = parse_mul()
+        while True:
+            if match_op("+"):
+                val += parse_mul()
+            elif match_op("-"):
+                val -= parse_mul()
+            else:
+                return val
+
+    def parse_mul() -> int:
+        """Evaluate multiplicative `*`, `/`, and `%` expressions."""
+        val = parse_unary()
+        while True:
+            if match_op("*"):
+                val *= parse_unary()
+            elif match_op("/"):
+                rhs = parse_unary()
+                val = (val // rhs) if rhs else 0
+            elif match_op("%"):
+                rhs = parse_unary()
+                val = (val % rhs) if rhs else 0
+            else:
+                return val
+
+    def parse_unary() -> int:
+        """Evaluate unary `!`, `~`, `+`, and `-` expressions."""
+        if match_op("!"):
+            return 0 if parse_unary() else 1
+        if match_op("~"):
+            return ~parse_unary()
+        if match_op("-"):
+            return -parse_unary()
+        if match_op("+"):
+            return parse_unary()
+        return parse_primary()
+
+    def parse_primary() -> int:
+        """Evaluate parenthesized groups, literals, and `defined(...)` predicates."""
+        tok = peek()
+        if tok is None:
+            return 0
+        kind, val = advance()
+        if kind == "op" and val == "(":
+            inner = parse_ternary()
+            match_op(")")
+            return inner
+        if kind in {"dec", "hex", "char"}:
+            return _parse_pp_int(kind, val)
+        if kind == "ident":
+            if val == "defined":
+                if match_op("("):
+                    ntok = peek()
+                    ident = advance()[1] if (ntok and ntok[0] == "ident") else ""
+                    match_op(")")
+                else:
+                    ntok = peek()
+                    ident = advance()[1] if (ntok and ntok[0] == "ident") else ""
+                return 1 if ident in defined else 0
+            # Skip arguments of unknown function-like macros so expression parsing stays aligned.
+            if match_op("("):
+                depth = 1
+                while depth > 0 and peek() is not None:
+                    _, pval = advance()
+                    if pval == "(":
+                        depth += 1
+                    elif pval == ")":
+                        depth -= 1
+                return 0
+            return defined.get(val, 0)
+        return 0
+
+    return bool(parse_ternary())
+
+
+def _strip_inactive_preproc_blocks(text: str) -> str:
+    """Drop inactive #if 0 / #ifdef blocks in O(N) when cc -E cannot preprocess the file."""
+    out: list[str] = []
+    defined: dict[str, int] = {}
+    # Track nested conditional preprocessor blocks with (parent_active, branch_active, branch_taken)
+    # so `#ifdef TEST`, `#if defined(TEST)`, and `#if 0` stubs are ignored faithfully.
+    stack: list[tuple[bool, bool, bool]] = []
+    define_re = re.compile(r"^\s*#\s*define\s+([A-Za-z_]\w*)(?:\s+(.*))?$")
+    undef_re = re.compile(r"^\s*#\s*undef\s+([A-Za-z_]\w*)")
+    if_re = re.compile(r"^\s*#\s*(ifdef|ifndef|if|elif|else|endif)\b(.*)$")
+
+    for line in _strip_c_comments_only(text).splitlines():
+        active = stack[-1][1] if stack else True
+        m = if_re.match(line)
+        if m:
+            dir_kw, rest = m.group(1), m.group(2).strip()
+            if dir_kw == "ifdef":
+                tok = (rest.split() or [""])[0]
+                cond = tok in defined
+                stack.append((active, active and cond, cond))
+            elif dir_kw == "ifndef":
+                tok = (rest.split() or [""])[0]
+                cond = tok not in defined
+                stack.append((active, active and cond, cond))
+            elif dir_kw == "if":
+                cond = _eval_preproc_expr(rest, defined)
+                stack.append((active, active and cond, cond))
+            elif dir_kw == "elif" and stack:
+                parent_active, _, taken = stack.pop()
+                cond = (not taken) and _eval_preproc_expr(rest, defined)
+                stack.append((parent_active, parent_active and cond, taken or cond))
+            elif dir_kw == "else" and stack:
+                parent_active, _, taken = stack.pop()
+                stack.append((parent_active, parent_active and (not taken), True))
+            elif dir_kw == "endif" and stack:
+                stack.pop()
+            continue
+        if not active:
+            continue
+        dm = define_re.match(line)
+        if dm:
+            macro_val = (dm.group(2) or "").strip()
+            try:
+                defined[dm.group(1)] = (
+                    int(macro_val.rstrip("uUlL"), 0) if macro_val else 1
+                )
+            except ValueError:
+                defined[dm.group(1)] = 1
+        else:
+            um = undef_re.match(line)
+            if um:
+                defined.pop(um.group(1), None)
+        out.append(line)
+    return "\n".join(out)
+
+
+def has_main_definition(
+    file_path: Path, include_dirs: Sequence[Path] | None = None
+) -> bool:
+    """Return True if C source file defines an active main() entrypoint."""
     if not file_path.exists() or file_path.suffix != ".c":
         return False
     raw_txt = file_path.read_text(encoding="utf-8", errors="ignore")
     cleaned = strip_c_comments_and_strings(raw_txt)
-    if bool(re.search(r"\bmain\s*\(", cleaned)):
-        return True
-    if "##" in cleaned or "#define" in cleaned:
-        try:
-            res = subprocess.run(
-                ["cc", "-E", "-P", str(file_path)],
-                capture_output=True,
-                text=True,
-                errors="replace",
-                timeout=2,
+    if (
+        not re.search(r"\bmain\s*\(", cleaned)
+        and "##" not in cleaned
+        and "#define" not in cleaned
+    ):
+        return False
+    inc_flags: list[str] = ["-I", str(file_path.parent)]
+    for d in include_dirs or ():
+        inc_flags.extend(["-I", str(d)])
+    # Run the C preprocessor first so `#ifdef TEST` or `#if 0` mains are excluded accurately.
+    try:
+        res = subprocess.run(
+            [
+                "cc",
+                "-E",
+                "-D__NO_CTYPE",
+                *inc_flags,
+                "-x",
+                "c",
+                str(file_path),
+            ],
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=2,
+        )
+        if res.returncode == 0:
+            expanded = strip_c_comments_and_strings(
+                extract_user_preprocessed_code(res.stdout)
             )
-            if res.returncode == 0:
-                expanded = strip_c_comments_and_strings(res.stdout)
-                if re.search(r"\bmain\s*\(", expanded):
-                    return True
-        except Exception:
-            pass
-    return False
+            return bool(re.search(r"\bmain\s*\(", expanded))
+    except (OSError, subprocess.SubprocessError):
+        pass
+    stripped_blocks = strip_c_comments_and_strings(
+        _strip_inactive_preproc_blocks(raw_txt)
+    )
+    return bool(re.search(r"\bmain\s*\(", stripped_blocks))
 
 
 def _normalize_symbol(raw_token: str) -> tuple[str, bool]:
@@ -269,10 +600,15 @@ def _normalize_symbol(raw_token: str) -> tuple[str, bool]:
         return raw_sym, True
     if raw_sym in GLIBC_ALIAS_MAP:
         return GLIBC_ALIAS_MAP[raw_sym], False
-    # Strip at most one leading underscore for macOS Mach-O (`_write` -> `write`),
-    # but do NOT strip double underscores unless in GLIBC_ALIAS_MAP or INTRINSIC_SYMBOLS.
+    # Resolve Darwin Mach-O extra leading underscore (`___stdinp` -> `__stdinp`, `___error` -> `__error`)
+    # against explicit intrinsic/alias maps without stripping `__` from arbitrary internal symbols.
+    macho_stripped = raw_sym[1:] if raw_sym.startswith("_") else raw_sym
+    if macho_stripped in INTRINSIC_SYMBOLS:
+        return macho_stripped, True
+    if macho_stripped in GLIBC_ALIAS_MAP:
+        return GLIBC_ALIAS_MAP[macho_stripped], False
     sym_name = (
-        raw_sym[1:]
+        macho_stripped
         if (raw_sym.startswith("_") and not raw_sym.startswith("__"))
         else raw_sym
     )
@@ -327,11 +663,73 @@ def extract_defined_and_undefined_symbols(
 
 
 _ASM_KEYWORD_RE = re.compile(r"\b(__asm__|__asm|asm)\b")
+_FORBIDDEN_ATTR_RE = re.compile(
+    r"__attribute__\s*\(\s*\([^)]*(?:\b(?:constructor|destructor|ifunc|alias)\b"
+    r"|section\s*\(\s*\"[^\"]*(?:init_array|fini_array|ctors|dtors|mod_init_func|mod_term_func|interpose))[^)]*\)\s*\)"
+    r"|#\s*pragma\s+(?:startup|exit|init|fini)\b",
+    re.DOTALL,
+)
 _PREPROC_MARKER_RE = re.compile(r'^#\s+\d+\s+"([^"]+)"(.*)$')
 _RAW_SYSCALL_INSN_RE = re.compile(
-    r"^\s*[0-9a-f]+:\t[^\t]+\t(?:(?:syscall|sysenter|svc)\b|int\s+\$?0x80\b)",
+    r"^\s*(?:0x)?[0-9a-fA-F]+:?(?:\t[^\t]+\t|\s+(?:[0-9a-fA-F]{2,8}\s+)+|\t)\s*"
+    r"(?:(?:syscall|sysenter|svc)\b|int\s+\$?0x80\b)",
     re.MULTILINE,
 )
+_FORBIDDEN_INIT_SECTIONS_RE = re.compile(
+    r"(?:\.(?:init_array|fini_array|ctors|dtors)(?:\.\d+)?|__mod_init_func|__mod_term_func|__interpose)\b"
+)
+
+
+def _has_raw_syscall_insn(targets: Sequence[Path]) -> bool:
+    """Scan compiled objects or binaries for direct syscall instructions across Linux/macOS."""
+    if not targets:
+        return False
+    cmd: list[str] | None = None
+    if shutil.which("objdump") is not None:
+        cmd = ["objdump", "-d", *[str(t) for t in targets]]
+    elif sys.platform.startswith("darwin") and shutil.which("otool") is not None:
+        cmd = ["otool", "-tv", *[str(t) for t in targets]]
+    if cmd is None:
+        return False
+    try:
+        od_proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=5.0,
+        )
+        return od_proc.returncode == 0 and bool(
+            _RAW_SYSCALL_INSN_RE.search(od_proc.stdout)
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def _has_forbidden_init_sections(obj_files: Sequence[Path]) -> bool:
+    """Detect user-defined constructor/destructor ELF or Mach-O sections in student objects."""
+    if not obj_files:
+        return False
+    cmd: list[str] | None = None
+    if shutil.which("objdump") is not None:
+        cmd = ["objdump", "-h", *[str(o) for o in obj_files]]
+    elif sys.platform.startswith("darwin") and shutil.which("otool") is not None:
+        cmd = ["otool", "-l", *[str(o) for o in obj_files]]
+    if cmd is None:
+        return False
+    try:
+        sec_proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=5.0,
+        )
+        return sec_proc.returncode == 0 and bool(
+            _FORBIDDEN_INIT_SECTIONS_RE.search(sec_proc.stdout)
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
 
 
 def extract_user_preprocessed_code(pp_stdout: str) -> str:
@@ -390,6 +788,14 @@ def verify_symbol_whitelist(
                 )
             raw_code = cfile.read_text(encoding="utf-8", errors="replace")
             clean_code = strip_c_comments_and_strings(raw_code)
+            if _FORBIDDEN_ATTR_RE.search(clean_code):
+                return (
+                    CompileResult(True, "", 0, "", ""),
+                    SymbolCheckResult(
+                        False,
+                        reason="Cheating (-42): Constructor/destructor attributes or custom init sections are strictly forbidden",
+                    ),
+                )
             if _ASM_KEYWORD_RE.search(clean_code):
                 return (
                     CompileResult(True, "", 0, "", ""),
@@ -405,18 +811,26 @@ def verify_symbol_whitelist(
                         cwd=work_dir,
                         timeout=5.0,
                     )
-                    if pp.returncode == 0 and _ASM_KEYWORD_RE.search(
-                        strip_c_comments_and_strings(
+                    if pp.returncode == 0:
+                        pp_clean = strip_c_comments_and_strings(
                             extract_user_preprocessed_code(pp.stdout)
                         )
-                    ):
-                        return (
-                            CompileResult(True, "", 0, "", ""),
-                            SymbolCheckResult(
-                                False,
-                                reason="Cheating (-42): Inline assembly is strictly forbidden",
-                            ),
-                        )
+                        if _FORBIDDEN_ATTR_RE.search(pp_clean):
+                            return (
+                                CompileResult(True, "", 0, "", ""),
+                                SymbolCheckResult(
+                                    False,
+                                    reason="Cheating (-42): Constructor/destructor attributes or custom init sections are strictly forbidden",
+                                ),
+                            )
+                        if _ASM_KEYWORD_RE.search(pp_clean):
+                            return (
+                                CompileResult(True, "", 0, "", ""),
+                                SymbolCheckResult(
+                                    False,
+                                    reason="Cheating (-42): Inline assembly is strictly forbidden",
+                                ),
+                            )
                 except (OSError, subprocess.SubprocessError):
                     pass
 
@@ -496,70 +910,66 @@ def verify_symbol_whitelist(
 
     compile_res = CompileResult(True, "\n".join(cmds_run), 0, "", "", dual_warnings)
 
-    if obj_files and shutil.which("objdump") is not None:
-        try:
-            od_proc = subprocess.run(
-                ["objdump", "-d", *[str(o) for o in obj_files]],
-                capture_output=True,
-                text=True,
-                errors="replace",
-                timeout=5.0,
-            )
-            if od_proc.returncode == 0 and _RAW_SYSCALL_INSN_RE.search(od_proc.stdout):
-                return (
-                    compile_res,
-                    SymbolCheckResult(
-                        ok=False,
-                        reason="Cheating (-42): Inline assembly / direct syscall instruction is strictly forbidden",
-                    ),
-                )
-        except (OSError, subprocess.SubprocessError):
-            pass
-
-    # Fail closed if nm is unavailable (GRD-006)
-    if shutil.which("nm") is None:
+    if _has_forbidden_init_sections(obj_files):
         return (
             compile_res,
             SymbolCheckResult(
                 ok=False,
-                reason="Configuration Error: nm binary not available for symbol verification",
+                reason="Cheating (-42): Constructor/destructor attributes or custom init sections are strictly forbidden",
             ),
         )
 
-    defined, undefined, exported_text, raw_nm = _parse_nm_symbols(obj_files)
+    return compile_res, _evaluate_symbol_tables(obj_files, allowed_functions)
+
+
+def _evaluate_symbol_tables(
+    targets: Sequence[Path],
+    allowed_functions: list[str] | None,
+) -> SymbolCheckResult:
+    """Validate undefined external symbols from compiled objects or linked binaries."""
+    if _has_raw_syscall_insn(targets):
+        return SymbolCheckResult(
+            ok=False,
+            reason="Cheating (-42): Inline assembly / direct syscall instruction is strictly forbidden",
+        )
+
+    # Fail closed if nm is unavailable (GRD-006).
+    if shutil.which("nm") is None:
+        return SymbolCheckResult(
+            ok=False,
+            reason="Configuration Error: nm binary not available for symbol verification",
+        )
+
+    defined, undefined, exported_text, raw_nm = _parse_nm_symbols(list(targets))
     external_calls = sorted(undefined - defined - INTRINSIC_SYMBOLS)
 
-    # Universal Anti-Cheat Gate: dlopen/dlsym dynamic resolution & __real_* linker bypass are strictly forbidden even if unrestricted
+    # Reject dynamic linker resolution and GNU ld --wrap bypasses regardless of whitelist.
     cheat_symbols = {"dlopen", "dlsym", "dlvsym", "dlmopen"}
     cheating_hits = [
         sym
         for sym in external_calls
-        if sym in cheat_symbols or sym.startswith("__real_")
+        if sym in cheat_symbols
+        or sym.startswith("__real_")
+        or sym.startswith("___real_")
     ]
     if cheating_hits:
-        return (
-            compile_res,
-            SymbolCheckResult(
-                ok=False,
-                undefined_symbols=external_calls,
-                forbidden_called=cheating_hits,
-                defined_symbols=sorted(exported_text),
-                raw_nm_output=raw_nm,
-                reason=f"Cheating (-42): Forbidden function(s) called: {', '.join(cheating_hits)} (Dynamic linking bypass detected)",
-            ),
+        return SymbolCheckResult(
+            ok=False,
+            undefined_symbols=external_calls,
+            forbidden_called=cheating_hits,
+            defined_symbols=sorted(exported_text),
+            raw_nm_output=raw_nm,
+            reason=f"Cheating (-42): Forbidden function(s) called: {', '.join(cheating_hits)} (Dynamic linking bypass detected)",
         )
 
     if allowed_functions is None or any(
         str(fn).lower() in {"anything", "all", "*"} for fn in allowed_functions
     ):
-        return (
-            compile_res,
-            SymbolCheckResult(
-                True,
-                defined_symbols=sorted(exported_text),
-                raw_nm_output=raw_nm,
-                reason="Unrestricted",
-            ),
+        return SymbolCheckResult(
+            True,
+            defined_symbols=sorted(exported_text),
+            raw_nm_output=raw_nm,
+            reason="Unrestricted",
         )
 
     whitelist = {
@@ -577,28 +987,34 @@ def verify_symbol_whitelist(
         whitelist.add("errno")
 
     forbidden_hits = [sym for sym in external_calls if sym not in whitelist]
-
     if forbidden_hits:
-        return (
-            compile_res,
-            SymbolCheckResult(
-                ok=False,
-                undefined_symbols=external_calls,
-                forbidden_called=forbidden_hits,
-                defined_symbols=sorted(exported_text),
-                raw_nm_output=raw_nm,
-                reason=f"Cheating (-42): Forbidden function(s) called: {', '.join(forbidden_hits)} (Allowed: {', '.join(sorted(whitelist)) or 'None'})",
-            ),
-        )
-
-    return (
-        compile_res,
-        SymbolCheckResult(
-            ok=True,
+        return SymbolCheckResult(
+            ok=False,
             undefined_symbols=external_calls,
-            forbidden_called=[],
+            forbidden_called=forbidden_hits,
             defined_symbols=sorted(exported_text),
             raw_nm_output=raw_nm,
-            reason="OK",
-        ),
+            reason=f"Cheating (-42): Forbidden function(s) called: {', '.join(forbidden_hits)} (Allowed: {', '.join(sorted(whitelist)) or 'None'})",
+        )
+
+    return SymbolCheckResult(
+        ok=True,
+        undefined_symbols=external_calls,
+        forbidden_called=[],
+        defined_symbols=sorted(exported_text),
+        raw_nm_output=raw_nm,
+        reason="OK",
     )
+
+
+def verify_binary_symbols(
+    binary_path: Path,
+    allowed_functions: list[str] | None,
+) -> SymbolCheckResult:
+    """Verify undefined symbols and disassembly of a Makefile-built binary or archive."""
+    if not binary_path.exists():
+        return SymbolCheckResult(
+            ok=False,
+            reason=f"Configuration Error: target binary '{binary_path.name}' missing",
+        )
+    return _evaluate_symbol_tables([binary_path], allowed_functions)

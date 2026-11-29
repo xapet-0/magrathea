@@ -97,6 +97,53 @@ fixed_tests:
   stdout: 'ABCDEF|1
 
     '
+- name: test_11_null_content_element
+  setup:
+  - struct s_queue *q = init()
+  - enqueue(q, NULL)
+  - int e_before = isEmpty(q)
+  - int p_null = (peek(q) == NULL)
+  - int d_null = (dequeue(q) == NULL)
+  - int e_after = isEmpty(q)
+  call: printf("%d,%d,%d,%d\n", e_before, p_null, d_null, e_after); free(q)
+  tier: edge
+  stdout: '0,1,1,1
+
+    '
+- name: test_12_multiple_empty_refill_cycles
+  setup:
+  - struct s_queue *q = init()
+  - enqueue(q, "x"); char *a = (char *)dequeue(q); int e1 = isEmpty(q);
+  - enqueue(q, "y"); char *b = (char *)dequeue(q); int e2 = isEmpty(q);
+  - enqueue(q, "z"); char *c = (char *)dequeue(q); int e3 = isEmpty(q);
+  call: printf("%s,%d,%s,%d,%s,%d\n", a, e1, b, e2, c, e3); free(q)
+  tier: edge
+  stdout: 'x,1,y,1,z,1
+
+    '
+- name: test_13_dequeue_on_empty_preserves_queue
+  setup:
+  - struct s_queue *q = init()
+  - dequeue(q); dequeue(q); dequeue(q); enqueue(q, "ok");
+  - char *p = (char *)peek(q)
+  - char *d = (char *)dequeue(q)
+  - int e = isEmpty(q)
+  call: printf("%s,%s,%d\n", p, d, e); free(q)
+  tier: edge
+  stdout: 'ok,ok,1
+
+    '
+- name: test_14_stress_50_elements_fifo
+  setup:
+  - struct s_queue *q = init()
+  - 'int ok = 1; long sum = 0; for (long i = 1; i <= 50; ++i) enqueue(q, (void *)i);
+    for (long i = 1; i <= 50; ++i) { long v = (long)dequeue(q); if (v != i) ok = 0;
+    sum += v; }'
+  call: printf("%d,%ld,%d\n", ok, sum, isEmpty(q)); free(q)
+  tier: stress
+  stdout: '1,1275,1
+
+    '
 folder_examples:
 - expected: 'Output: 1337,1\n    struct s_queue *q = init(); printf("%d,%d,%d\n",
     isEmpty(q), peek(q) == NULL, dequeue(q) == NULL)\n    Output: 1,1,1\n    struct

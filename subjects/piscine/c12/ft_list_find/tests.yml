@@ -20,37 +20,37 @@ fixed_tests:
 
     '
 - name: test_05_find_last_of_four
-  call: t_list d={"d",0},c={"c",&d},b={"b",&c},a={"a",&b}; printf("%d\n",ft_list_find(&a,"d",dt_cmp)==&d);
+  call: t_list d = {.data = "d", .next = 0},c = {.data = "c", .next = &d},b = {.data = "b", .next = &c},a = {.data = "a", .next = &b}; printf("%d\n",ft_list_find(&a,"d",dt_cmp)==&d);
   tier: baseline
   stdout: '1
 
     '
 - name: test_06_returns_first_matching_node
-  call: t_list c={"x",0},b={"x",&c},a={"a",&b}; printf("%d\n",ft_list_find(&a,"x",dt_cmp)==&b);
+  call: t_list c = {.data = "x", .next = 0},b = {.data = "x", .next = &c},a = {.data = "a", .next = &b}; printf("%d\n",ft_list_find(&a,"x",dt_cmp)==&b);
   tier: edge
   stdout: '1
 
     '
 - name: test_07_single_node_found_and_not_found
-  call: t_list a={"42",0}; printf("%d:%d\n",ft_list_find(&a,"42",dt_cmp)==&a,ft_list_find(&a,"0",dt_cmp)==NULL);
+  call: t_list a = {.data = "42", .next = 0}; printf("%d:%d\n",ft_list_find(&a,"42",dt_cmp)==&a,ft_list_find(&a,"0",dt_cmp)==NULL);
   tier: edge
   stdout: '1:1
 
     '
 - name: test_08_find_empty_string
-  call: t_list b={"",0},a={"nonempty",&b}; printf("%d\n",ft_list_find(&a,"",dt_cmp)==&b);
+  call: t_list b = {.data = "", .next = 0},a = {.data = "nonempty", .next = &b}; printf("%d\n",ft_list_find(&a,"",dt_cmp)==&b);
   tier: edge
   stdout: '1
 
     '
 - name: test_09_find_middle_node
-  call: t_list e={"5",0},d={"4",&e},c={"3",&d},b={"2",&c},a={"1",&b}; printf("%s\n",(char*)ft_list_find(&a,"3",dt_cmp)->data);
+  call: t_list e = {.data = "5", .next = 0},d = {.data = "4", .next = &e},c = {.data = "3", .next = &d},b = {.data = "2", .next = &c},a = {.data = "1", .next = &b}; printf("%s\n",(char*)ft_list_find(&a,"3",dt_cmp)->data);
   tier: baseline
   stdout: '3
 
     '
 - name: test_10_prefix_not_equal
-  call: t_list b={"abc",0},a={"ab",&b}; printf("%d:%d\n",ft_list_find(&a,"a",dt_cmp)==NULL,ft_list_find(&a,"abc",dt_cmp)==&b);
+  call: t_list b = {.data = "abc", .next = 0},a = {.data = "ab", .next = &b}; printf("%d:%d\n",ft_list_find(&a,"a",dt_cmp)==NULL,ft_list_find(&a,"abc",dt_cmp)==&b);
   tier: stress
   stdout: '1:1
 

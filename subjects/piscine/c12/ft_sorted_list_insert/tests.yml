@@ -1,5 +1,5 @@
 fixed_tests:
-- call: t_list c={"c",0}; t_list a={"a",&c}; t_list *l=&a; ft_sorted_list_insert(&l,"b",dt_cmp);
+- call: t_list c = {.data = "c", .next = 0}; t_list a = {.data = "a", .next = &c}; t_list *l=&a; ft_sorted_list_insert(&l,"b",dt_cmp);
     while(l){printf("%s",(char*)l->data);l=l->next;} printf("\n");
   name: pool_ft_sorted_list_insert_T01
   stdout: 'abc
@@ -10,27 +10,27 @@ fixed_tests:
   stdout: 'first:1
 
     '
-- call: t_list b={"b",0}; t_list *l=&b; ft_sorted_list_insert(&l,"a",dt_cmp); while(l){printf("%s",(char*)l->data);l=l->next;}
+- call: t_list b = {.data = "b", .next = 0}; t_list *l=&b; ft_sorted_list_insert(&l,"a",dt_cmp); while(l){printf("%s",(char*)l->data);l=l->next;}
     printf("\n");
   name: ft_sorted_list_insert_at_head
   stdout: 'ab
 
     '
-- call: t_list a={"a",0}; t_list *l=&a; ft_sorted_list_insert(&l,"z",dt_cmp); while(l){printf("%s",(char*)l->data);l=l->next;}
+- call: t_list a = {.data = "a", .next = 0}; t_list *l=&a; ft_sorted_list_insert(&l,"z",dt_cmp); while(l){printf("%s",(char*)l->data);l=l->next;}
     printf("\n");
   name: ft_sorted_list_insert_at_tail
   stdout: 'az
 
     '
 - name: test_05_insert_duplicate
-  call: t_list c={"c",0},b={"b",&c},a={"a",&b}; t_list *l=&a; ft_sorted_list_insert(&l,"b",dt_cmp);
+  call: t_list c = {.data = "c", .next = 0},b = {.data = "b", .next = &c},a = {.data = "a", .next = &b}; t_list *l=&a; ft_sorted_list_insert(&l,"b",dt_cmp);
     while(l){printf("%s",(char*)l->data);l=l->next;} printf("\n");
   tier: edge
   stdout: 'abbc
 
     '
 - name: test_06_insert_empty_string_at_head
-  call: t_list b={"b",0},a={"a",&b}; t_list *l=&a; ft_sorted_list_insert(&l,"",dt_cmp);
+  call: t_list b = {.data = "b", .next = 0},a = {.data = "a", .next = &b}; t_list *l=&a; ft_sorted_list_insert(&l,"",dt_cmp);
     while(l){printf("[%s]",(char*)l->data);l=l->next;} printf("\n");
   tier: edge
   stdout: '[][a][b]

@@ -34,15 +34,17 @@ fixed_tests:
   category: Functional
   tier: baseline
 - name: test_05_needle_at_start
-  call: printf("%s\n", ft_strstr("abcdef", "abc"))
+  call: 'char s[] = "abcdef"; char *p = ft_strstr(s, "abc"); printf("%d:%s\n", p ==
+    s, p ? p : "(null)")'
   tier: baseline
-  stdout: 'abcdef
+  stdout: '1:abcdef
 
     '
 - name: test_06_needle_equals_haystack
-  call: printf("%s\n", ft_strstr("42school", "42school"))
+  call: 'char s[] = "42school"; char *p = ft_strstr(s, "42school"); printf("%d:%s\n",
+    p == s, p ? p : "(null)")'
   tier: baseline
-  stdout: '42school
+  stdout: '1:42school
 
     '
 - name: test_07_needle_longer_than_haystack
@@ -67,6 +69,40 @@ fixed_tests:
   call: 'char s[] = "mississippi"; char *p = ft_strstr(s, "issip"); printf("%d:%s\n", p == s + 4, p ? p : "(null)")'
   tier: stress
   stdout: '1:issippi
+
+    '
+- name: test_11_pointer_offset_mid_string
+  call: 'char s[] = "0123456789"; char *p = ft_strstr(s, "567"); printf("%d:%s\n", p
+    == s + 5, p ? p : "(null)")'
+  tier: baseline
+  stdout: '1:56789
+
+    '
+- name: test_12_single_char_at_end
+  call: 'char s[] = "abcdefZ"; char *p = ft_strstr(s, "Z"); printf("%d:%s\n", p == s
+    + 6, p ? p : "(null)")'
+  tier: edge
+  stdout: '1:Z
+
+    '
+- name: test_13_repeated_partial_prefix
+  call: 'char s[] = "ababababc"; char *p = ft_strstr(s, "ababc"); printf("%d:%s\n",
+    p == s + 4, p ? p : "(null)")'
+  tier: stress
+  stdout: '1:ababc
+
+    '
+- name: test_14_needle_has_extra_tail_mismatch
+  call: 'char s[] = "hello world"; printf("%d\n", ft_strstr(s, "world!") == NULL)'
+  tier: edge
+  stdout: '1
+
+    '
+- name: test_15_first_occurrence_returned
+  call: 'char s[] = "42_1337_42_1337"; char *p = ft_strstr(s, "1337"); printf("%d:%s\n",
+    p == s + 3, p ? p : "(null)")'
+  tier: edge
+  stdout: '1:1337_42_1337
 
     '
 subject_examples:

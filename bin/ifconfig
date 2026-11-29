@@ -44,37 +44,31 @@ render_lo() {
 detect_host_mac() {
     if [ "${DT_LIVE_IFCONFIG:-0}" = "1" ]; then
         for addr_file in /sys/class/net/*/address; do
-            if [ -r "${addr_file}" ]; then
-                val="$(cat "${addr_file}")"
-                if [ "${val}" != "00:00:00:00:00:00" ] && [ -n "${val}" ]; then
-                    printf '%s\n' "${val}"
-                    return 0
-                fi
+            [ -r "${addr_file}" ] || continue
+            val="$(cat "${addr_file}")"
+            if [ "${val}" != "00:00:00:00:00:00" ] && [ -n "${val}" ]; then
+                printf '%s\n' "${val}"
+                return 0
             fi
         done
+        if sys_if="$(find_system_ifconfig)"; then
+            mac_val="$("${sys_if}" 2>/dev/null \
+                | tr '\t' ' ' \
+                | grep -E '^ *(ether|lladdr) ' \
+                | sed 's/^ *//; s/  */ /g' \
+                | cut -d' ' -f2 \
+                | grep -v '^00:00:00:00:00:00$' \
+                | head -n 1 || true)"
+            [ -n "${mac_val}" ] && printf '%s\n' "${mac_val}" && return 0
+        fi
     fi
     printf '%s\n' "${DT_MOCK_ETHER:-02:42:ac:11:00:02}"
 }
 
-render_single_iface() {
-    req="$1"
-    mac="$2"
-    fam="$3"
-    if [ "${req}" = "lo" ] || [ "${req}" = "lo0" ]; then
-        render_lo "${req}" "${fam}"
-        return 0
-    fi
-    if [ "${req}" = "eth0" ] || [ "${req}" = "en0" ]; then
-        render_eth "${req}" "${mac}" "${fam}"
-        return 0
-    fi
-    printf 'ifconfig: interface %s does not exist\n' "${req}" >&2
-    return 1
-}
-
 find_system_ifconfig() {
     self_dir="$(cd -- "$(dirname -- "$0")" 2>/dev/null && pwd -P)"
-    self_real="$(readlink -f "$0" 2>/dev/null || printf '%s' "$0")"
+    self_real="$(readlink -f "$0" 2>/dev/null ||
+        readlink "$0" 2>/dev/null || printf '%s' "$0")"
     rem="${PATH:-}:/sbin:/usr/sbin:/bin:/usr/bin:"
     while [ -n "${rem}" ]; do
         dir="${rem%%:*}"
@@ -86,10 +80,12 @@ find_system_ifconfig() {
         if [ -n "${self_dir}" ] && [ "${cand_dir}" = "${self_dir}" ]; then
             continue
         fi
-        cand_real="$(readlink -f "${cand}" 2>/dev/null || printf '%s' "$cand")"
-        if [ "${cand_real}" = "${self_real}" ] || [ "$cand_real" = "$0" ]; then
-            continue
-        fi
+        cand_real="$(readlink -f "${cand}" 2>/dev/null ||
+            readlink "${cand}" 2>/dev/null || printf '%s' "${cand}")"
+        case "${cand_real}" in
+            "${self_real}" | "$0") continue ;;
+            *) ;;
+        esac
         printf '%s\n' "${cand}"
         return 0
     done
@@ -100,21 +96,22 @@ main() {
     fam="all"
     req=""
     for arg in "$@"; do
-        if [ "${arg}" = "-l" ]; then
-            printf 'eth0 lo0\n'
-            return 0
-        elif [ "${arg}" = "-d" ]; then
-            return 0
-        elif [ "${arg}" = "link" ] || [ "${arg}" = "ether" ]; then
-            fam="${arg}"
-        elif [ "${arg#-}" = "${arg}" ] && [ -z "${req}" ]; then
-            req="${arg}"
-        fi
+        case "${arg}" in
+            -l) printf 'eth0 lo0\n'; return 0 ;;
+            -d) return 0 ;;
+            link | ether) fam="${arg}" ;;
+            -*) ;;
+            *) [ -z "${req}" ] && req="${arg}" ;;
+        esac
     done
     mac="$(detect_host_mac)"
-    if [ -n "${req}" ]; then
-        render_single_iface "${req}" "${mac}" "${fam}"
-        return "$?"
+    if [ "${req}" = "lo" ] || [ "${req}" = "lo0" ]; then
+        render_lo "${req}" "${fam}"; return 0
+    elif [ "${req}" = "eth0" ] || [ "${req}" = "en0" ]; then
+        render_eth "${req}" "${mac}" "${fam}"; return 0
+    elif [ -n "${req}" ]; then
+        printf 'ifconfig: interface %s does not exist\n' "${req}" >&2
+        return 1
     fi
     render_eth "eth0" "${mac}" "${fam}"
     if [ -n "${DT_MOCK_ETHER2:-}" ]; then

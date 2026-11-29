@@ -11,7 +11,7 @@
 
 **Magrathea** is an autonomous, zero-dependency offline simulation and continuous evaluation ecosystem for the **42 and 1337 Coding School** curriculum. It delivers an offline implementation of **ExamShell** (`v0.1.1`), the interactive curriculum browser and grader **Moulinette**, the headless 5-gate **Deepthought** evaluator, the **Pool Forge** (`pforge`) exercise packager, and the official **Norminette v3** and **Shnorm v4.2** linters.
 
-Built for zero-setup portability and offline fidelity, Magrathea ships with **439 materialized exercises** (`136` C Piscine + `303` Exam), **20 official curriculum PDFs**, **17 Piscine modules**, **18 exam pools**, verified reference solutions in [`corrections/`](corrections/), a C11 linker-wrapped memory sentinel ([`sandbox_harness.c`](deepthought/sandbox_harness.c)) backed by [Tsoding Arena](third_party/tsoding_arena/arena.h), and a bundled pure-Python YAML parser ([`yaml/`](yaml/)) requiring zero external `pip` installs.
+Built for zero-setup portability and offline fidelity, Magrathea ships with **439 materialized exercises** (`136` C Piscine + `303` Exam), **20 official curriculum PDFs**, **21 Piscine modules**, **18 exam pools**, verified reference solutions in [`corrections/`](corrections/), a C11 linker-wrapped memory sentinel ([`sandbox_harness.c`](deepthought/sandbox_harness.c)) backed by [Tsoding Arena](third_party/tsoding_arena/arena.h), and a bundled pure-Python YAML parser ([`yaml/`](yaml/)) requiring zero external `pip` installs.
 
 ---
 
@@ -41,11 +41,11 @@ Built for zero-setup portability and offline fidelity, Magrathea ships with **43
 ## Key Capabilities
 
 * **Zero External Python Dependencies**: Uses only the Python 3.10+ standard library alongside a bundled pure-Python YAML 1.1 parser (`yaml/`), bundled official `norminette` (`3.3.60`), and bundled Tsoding `arena.h`. No virtual environment or internet access is required after checkout.
-* **Hermetic 5-Gate Evaluation Pipeline**: Evaluates submissions sequentially through Turn-In/Norm/Makefile checks, `#include` & `nm -u` symbol whitelisting, `-Wall -Wextra -Werror` strict compilation, C11 memory-sentinel sandboxing, and differential/fixed-vector testing.
+* **Hermetic 5-Gate Evaluation Pipeline**: Evaluates submissions sequentially through Turn-In/Quota/Norm/Makefile checks (with unfolded line-continuation auditing), `#include`/ISO C `#if`/post-link `nm -u`/raw-syscall symbol verification, `-Wall -Wextra -Werror` strict compilation, cross-OS Gate 4 memory-sentinel & `CLONE_NEWPID` + `PR_SET_CHILD_SUBREAPER` process containment ([`dt_subreaper.c`](deepthought/dt_subreaper.c)), and full-stream differential/edge-case testing.
 * **Complete 439-Exercise Catalog**: Every exercise includes `subject.en.txt`, `meta.yml`, `scale.yml`, boundary/edge-case `tests.yml`, and a reference implementation in `corrections/`.
-* **Dual-Domain Memory Isolation (`Arena-01`)**: Internal harness metadata is allocated in a separate mmap region arena ([`trusted_harness/dt_arena.c`](trusted_harness/dt_arena.c)), isolated from student heap allocations (`malloc`/`calloc`/`realloc`/`strdup`/`free`) guarded by 16-byte front (`0x5A`) and rear (`0xA5`) redzone canaries.
-* **Real & Practice (`--practice`) Exam Modes**: Supports realistic cluster conditions (local bare Vogsphere Git push verification, exponential cooldown timers, hidden `c_function` trace inputs) alongside a Practice mode for fast iterative debugging.
-* **Cross-Platform Workspace Safety**: Runs on Linux (`x86_64` / `aarch64`), macOS, and Windows WSL2 with 79-column TUI compliance (`80x24` terminals), `NO_COLOR` support, and POSIX/NTFS-safe repository paths.
+* **Cross-OS Dual-Domain Memory Isolation (`Arena-01`)**: Internal harness metadata lives in a separate `mmap` arena ([`trusted_harness/dt_arena.c`](trusted_harness/dt_arena.c)), isolated from student heap allocations (`malloc`/`calloc`/`realloc`/`strdup`/`free` and C++98 `operator new`/`delete`) guarded by 16-byte front (`0x5A`) and rear (`0xA5`) redzone canaries via GNU `ld` `--wrap` on Linux/WSL2 and `__DATA,__interpose` Mach-O dylib interposition (gated strictly to local student Mach-O binaries) on macOS.
+* **Real & Practice (`--practice`) Exam Modes**: Supports realistic cluster conditions (local bare Vogsphere `100 MiB` quota/Git push verification, exponential cooldown timers, hidden `c_function` trace inputs) alongside a Practice mode for fast iterative debugging.
+* **Cross-Platform Workspace Safety**: Runs on Linux (`x86_64` / `aarch64`), macOS (`darwin`), BSD, and Windows WSL2 (native `win32` exits `2` with WSL2 guidance), enforcing `<= 79`-column TUI/scorecard bounds (`80x24` terminals), `NO_COLOR` support, AppleDouble (`._*`) filtering, and POSIX/NTFS-safe repository paths.
 
 ---
 
@@ -68,7 +68,7 @@ Quick launch commands from the repository root:
 ```bash
 make help               # Display quick-reference targets and commands
 make check              # Verify OS tools, Python >= 3.10, and bundled norminette
-make list               # List all 17 C Piscine modules and 18 Exam pools
+make list               # List all 21 C Piscine modules and 18 Exam pools
 ./bin/moulinette        # Launch interactive Moulinette curriculum explorer & grader
 ./bin/examshell         # Launch interactive ExamShell (Real Mode)
 ./bin/examshell --practice   # Launch ExamShell in Practice / Coaching Mode
@@ -344,7 +344,7 @@ Tooling for scaffolding 4-component exercises (`subject.en.txt`, `meta.yml`, `sc
 
 ### 6. Cluster & Compatibility Utilities (`ft_lock`, `bc`, `ifconfig`)
 
-* **`bin/ft_lock`** — Cluster workstation screen locker & idle reporter (`--status`, `--check-idle`, `--dry-run`, `--config CONFIG`). Verifies D-Bus session ownership before invoking desktop lockers and confirms lock activation via D-Bus or `systemd-logind`.
+* **`bin/ft_lock`** — Cluster workstation screen locker & idle reporter (`--status`, `--check-idle`, `--dry-run`, `--config CONFIG`). Verifies D-Bus session ownership / `systemd-logind` on Linux and supports macOS `CGSession`, `pmset`, and `ioreg` HID idle detection.
 * **`bin/bc`** — POSIX.1-2024 arbitrary-precision calculator (`usage: bc [-hlqsvVw] [file ...]`). Delegates transparently to the host's system `bc` when installed (normalizing `-V` to `-v`), and provides a pure-Python arbitrary-precision fallback (`ibase`/`obase`, `scale`, `-l` mathlib) when `FT_BC_INTERNAL=1` or no system `bc` exists.
 * **`bin/ifconfig`** — Network interface shim (`[-l | -d | iface] [link | ether]`) for `shell01/mac.sh` and sandboxed runs. Delegates transparently to host `ifconfig` when present unless sandboxed via `DT_SANDBOX_IFCONFIG=1` or mock environment variables (`DT_LIVE_IFCONFIG=1`, `DT_MOCK_ETHER`, `DT_IFCONFIG_STYLE=bsd|openbsd`).
 
@@ -361,7 +361,8 @@ Tooling for scaffolding 4-component exercises (`subject.en.txt`, `meta.yml`, `sc
 | `MOULINETTE_DEBUG` | `moulinette` | Print full tracebacks inside REPL commands instead of keeping errors localized. |
 | `FT_STUDENT_PROFILE` | `deepthought` | Override student profile YAML file path. |
 | `MAGRATHEA_EXEC_TMPDIR` | `deepthought` | Override executable scratch build directory used for C/C++ sandbox binaries. |
-| `DT_REQUIRE_NAMESPACE_SANDBOX` | `deepthought` | Require Linux `CLONE_NEWUSER \| CLONE_NEWNS` namespace masking (`1`) instead of best-effort fallback. |
+| `DT_REQUIRE_NAMESPACE_SANDBOX` | `deepthought` | Enforce fail-closed Linux `CLONE_NEWUSER \| CLONE_NEWNS` namespace isolation (`1`) instead of best-effort fallback. |
+| `DT_STRICT_CHUNK_READ` | `deepthought` | Enable 1-byte `stdin` `read()` torture replay on exam `c_program` exercises when `--strict` is active (`1`; enabled by default for Piscine `c_program`s). |
 | `FT_BC_INTERNAL`, `BC_LINE_LENGTH` | `bc` | Force built-in Python `bc` engine (`1`) and configure output wrap width (default `70`). |
 | `DT_SANDBOX_IFCONFIG`, `DT_LIVE_IFCONFIG`, `DT_MOCK_ETHER` | `ifconfig` | Force deterministic cluster mock interfaces, host sysfs MAC lookup, or custom MAC output. |
 | `DT_SKIP_HOME_SYMLINKS` | `examshell`, `vogsphere` | Skip automatic `~/rendu` symlink creation in isolated runs (`1`). |
@@ -374,17 +375,17 @@ Every student submission is evaluated sequentially through five stages in [`deep
 
 | Gate | Stage | Mechanism | Diagnostic Verdicts |
 | :---: | :--- | :--- | :--- |
-| **1** | **Turn-In, Norm & Repository Gate** | Validates expected filenames, rejects symlinks and extraneous files, verifies `Makefile` rules (`all`, `clean`, `fclean`, `re`, relink check) via [`makefile_and_repo.py`](deepthought/makefile_and_repo.py), and runs `norminette` / `shnorm`. | `Nothing turned in` / `Norme KO` / `Makefile KO` |
-| **2** | **AST & Symbol Whitelist Gate** | Pre-scans C/C++ sources for forbidden `#include` directives, `switch` restrictions where applicable, or unauthorized `main()` definitions, then inspects compiled object symbols via `nm -u` against `allowed_functions` in `meta.yml`. | `Cheating (-42)` / `Forbidden function` |
-| **3** | **Strict Compilation Gate** | Compiles student sources alongside the generated test harness under `-Wall -Wextra -Werror` inside an isolated temporary build directory. | `Does not compile` |
-| **4** | **Sandbox & Memory Sentinel Gate** | Executes compiled binaries with resource limits (`RLIMIT_AS`/`RLIMIT_CPU`/`RLIMIT_NPROC`), kernel-permitted masking of `corrections/`, `subjects/`, and `pools/` (`unshare`), and Linux linker-wrapped heap/redzone instrumentation (Gates 1–3 & 5 active on macOS). | `Timeout` / `Segfault` / `Bus error` / `Abort` / `Leak KO` / `Redzone KO` / `Invalid Free KO` / `Double/Invalid Free KO` |
-| **5** | **Differential & Edge-Case Oracle** | Runs fixed, boundary, and oracle test vectors from `tests.yml`, comparing `stdout`, `stderr`, exit status, and mutated state against reference expectations. | `KO :(` / `OK :)` (`100/100`) |
+| **1** | **Turn-In, Quota, Norm & Repository Gate** | Validates expected filenames, Vogsphere `100 MiB` repo quota, symlinks/`>1 MiB`/extraneous files (C, C++, Python), unfolded `Makefile` wildcard/flag audit (`makefile_and_repo.py`), and `norminette` / `shnorm`. | `Nothing turned in` / `Vogsphere quota exceeded (>100 MB)` / `Norme KO` / `Makefile KO` |
+| **2** | **AST & Symbol Whitelist Gate** | Evaluates line-spliced `#include`s and ISO C `#if` preprocessor expressions (`compiler_and_symbols.py`), blocks `constructor`/`destructor`/`.init_array` and C++ `asm`/`system`/`popen`, checks object + post-link `nm -u` whitelists (`verify_binary_symbols`), and scans raw-syscall opcodes (`objdump` / `llvm-objdump` / `otool -tv`). | `Cheating (-42)` / `Forbidden function` |
+| **3** | **Strict Compilation Gate** | Compiles student sources alongside generated harnesses (including authentic 42 `Rush 00` parameterless `main.c` driver checks and C++98 `must_not_compile` const/copy tests) under `-Wall -Wextra -Werror` and dual `gcc`/`clang` under `--strict`. | `Does not compile` |
+| **4** | **Sandbox & Memory Sentinel Gate** | Executes submissions inside sanitized environments, `mode=000` `tmpfs` oracle mounts (`unshare`), Linux `CLONE_NEWPID` + `dt_subreaper.c` (`PR_SET_CHILD_SUBREAPER`) killing `setsid()` descendants, cross-OS Gate 4 memory sentinel (ELF `--wrap`, Darwin Mach-O `__DATA,__interpose`, Makefile driver shim, C++ `new`/`delete` shim), and `--strict` `DT_FAIL_MALLOC_AT`/`DT_CHUNK_READ` torture checks. | `Timeout` / `Segfault` / `Bus error` / `Abort` / `Leak KO` / `Redzone KO` / `Invalid Free KO` / `Double/Invalid Free KO` / `Strict KO` |
+| **5** | **Differential & Edge-Case Oracle** | Runs fixed, boundary, and oracle test vectors from `tests.yml`, locating mismatches across full streams (past `8 KiB`) and formatting `<= 79`-column `cat -vE` intra-line highlighted diffs (`ui_theme.py`). | `Diff KO :(` / `OK :)` (`100/100`) |
 
 ---
 
 ## Memory Sentinel & Arena-01 Telemetry
 
-Magrathea's C11 runtime harness ([`deepthought/sandbox_harness.c`](deepthought/sandbox_harness.c) and [`trusted_harness/`](trusted_harness/)) enforces strict isolation between harness allocations (guarded `mmap` Arena-01 regions with trailing `PROT_NONE` pages) and student heap memory on Linux/WSL2 (`GNU ld`) via linker wrapping (`-Wl,--wrap=malloc,calloc,realloc,reallocarray,strdup,strndup,free,read,exit,_exit,_Exit`):
+Magrathea's C11 runtime harness ([`deepthought/sandbox_harness.c`](deepthought/sandbox_harness.c) and [`trusted_harness/`](trusted_harness/)) enforces strict isolation between harness allocations (guarded `mmap` Arena-01 regions with trailing `PROT_NONE` pages) and student heap memory across Linux/WSL2 (`GNU ld` `-Wl,--wrap=malloc,calloc,realloc,reallocarray,strdup,strndup,free,read,exit,_exit,_Exit`, including Makefile-linked binaries via compiler-driver shimming), macOS (`-DDT_DARWIN_INTERPOSE` `__DATA,__interpose` Mach-O dylib injected strictly into local student Mach-O binaries), and C++98 (`operator new`/`delete` forwarding):
 
 | Exit / Signal Code | Diagnostic Status | Condition Trapped by `sandbox_harness.c` |
 | :---: | :--- | :--- |
@@ -402,7 +403,7 @@ Magrathea's C11 runtime harness ([`deepthought/sandbox_harness.c`](deepthought/s
 
 All **439 exercises** are materialized under [`subjects/`](subjects/) with matching reference solutions under [`corrections/`](corrections/):
 
-### 1. C & Shell Piscine — 17 Modules (`136` Exercises)
+### 1. C & Shell Piscine — 21 Modules (`136` Unique Exercises)
 
 | Module | Topic | Exercises | Official PDF |
 | :--- | :--- | :---: | :--- |
@@ -422,7 +423,11 @@ All **439 exercises** are materialized under [`subjects/`](subjects/) with match
 | `c11` | Function Pointers & Higher-Order Array Operations | `8` | `subjects/piscine/c11/C_11.pdf` |
 | `c12` | Singly Linked Lists (`t_list` creation, sorting, removal, merging) | `18` | `subjects/piscine/c12/C_12.pdf` |
 | `c13` | Binary Search Trees (`t_btree` traversals, level-order, apply) | `8` | `subjects/piscine/c13/C_13.pdf` |
-| `rush_bsq` | Rushes & Bonus (`rush00`–`rush02`, `colle02`, `match_n_match`, `sastantua`, `sudoku`, `bsq`) | `8` | `subjects/piscine/rush_bsq/*.en.pdf` |
+| `rush00` | Solo/Team Rush (`ft_putchar`, `rush00`–`rush04`) | `1` | `subjects/piscine/rush_bsq/rush00.en.pdf` |
+| `rush01` | 4x4 Skyscrapers Constraint Solver | `1` | `subjects/piscine/rush_bsq/rush01.en.pdf` |
+| `rush02` | Dictionary Number-to-Words Converter | `1` | `subjects/piscine/rush_bsq/rush02.en.pdf` |
+| `bsq` | Biggest Square Map Solver (`BSQ`) | `1` | `subjects/piscine/rush_bsq/bsq.en.pdf` |
+| `rush_bsq` | Legacy Piscine Projects (`colle02`, `sastantua`, `match_n_match`, `sudoku`) | `4` | `subjects/piscine/rush_bsq/*.en.pdf` |
 
 ### 2. Cluster Examinations — 18 Pool Definitions (`303` Unique Exercises)
 
@@ -437,7 +442,7 @@ All **439 exercises** are materialized under [`subjects/`](subjects/) with match
 make help       # Display quick-reference banner and common targets
 make check      # Check host compilers, Python >= 3.10, and official norminette
 make install    # Install missing system prerequisites and sync ~/.local/bin links
-make list       # Display all 17 C Piscine modules and 18 Exam pools
+make list       # Display all 21 C Piscine modules and 18 Exam pools
 make piscine    # Launch interactive Moulinette curriculum explorer
 make exam       # Launch interactive ExamShell (Real Mode)
 make practice   # Launch interactive ExamShell in Practice Mode
@@ -482,6 +487,7 @@ magrathea/
 │   ├── makefile_and_repo.py      # Makefile rule & relink verifier
 │   ├── shell_evaluator.py        # Shell exercise evaluator & fixture runner
 │   ├── sandbox_harness.c         # Linker-wrapped heap canary, leak & exit sentinel
+│   ├── dt_subreaper.c            # Linux CLONE_NEWPID + subreaper process supervisor
 │   ├── vogsphere.py              # Local bare Git repo & exponential cooldown logic
 │   ├── progression.py            # XP ledger, rank progression & profile storage
 │   ├── pool_forge.py             # Exercise scaffolder & distribution exporter
@@ -492,7 +498,11 @@ magrathea/
 │   ├── test_telemetry.py         # Harness telemetry contract & freshness helpers
 │   └── ui_theme.py               # ANSI/VT100 palette, viewport & pager engine
 ├── docs/                         # Technical specifications & 42 coding guidelines
-├── pools/                        # 17 Piscine catalogs, 18 Exam manifests & aliases
+│   ├── ARCHITECTURE.md           # High-level architecture & pipeline overview
+│   ├── CORE_ENGINE_5_GATES.md    # 5-gate evaluator & Arena-01 C11 sentinel spec
+│   ├── ARCHITECTURE_SPECIFICATION.md # Tiered design & peer-evaluation spec
+│   └── c-piscine/                # Multilingual 42 cluster guidelines
+├── pools/                        # 21 Piscine catalogs, 18 Exam manifests & aliases
 ├── subjects/                     # 439 exercise folders + 20 official curriculum PDFs
 ├── templates/                    # YAML and subject templates
 ├── tests/                        # Automated Python test suites (unittest)
@@ -511,8 +521,9 @@ magrathea/
 ## System Requirements
 
 * **Operating System**:
-  * **Linux (`x86_64` / `aarch64`) & Windows WSL2**: Full **5-Gate Pipeline** including GNU `ld` static linker wrapping (`-Wl,--wrap=...`) C11 Memory Sentinel (`DT_CHECK_LEAKS`, redzones, double-free detection) and unprivileged `CLONE_NEWUSER | CLONE_NEWNS` namespace masking when permitted by the host kernel.
-  * **macOS (`darwin`, Apple `ld64`)**: Supports **Gates 1–3 & Gate 5** (Norminette, `nm -u` symbol whitelist, `-Wall -Wextra -Werror` compilation, `rlimit`/session-group isolation, and differential oracle). Gate 4 `-Wl,--wrap` linker interception is Linux/WSL2 `GNU ld` specific and omitted automatically on macOS.
+  * **Linux (`x86_64` / `aarch64`) & Windows WSL2**: Full **5-Gate Pipeline** including GNU `ld` static linker wrapping (`-Wl,--wrap=...`) C11 Memory Sentinel (`DT_CHECK_LEAKS`, redzones, double-free, `DT_FAIL_MALLOC_AT`, `DT_CHUNK_READ`), unprivileged `CLONE_NEWUSER | CLONE_NEWNS | CLONE_NEWIPC | CLONE_NEWPID` namespace masking, and `dt_subreaper.c` (`PR_SET_CHILD_SUBREAPER`) orphan cleanup.
+  * **macOS (`darwin`, Apple `ld64`)**: Supports **Gates 1–5** via `__DATA,__interpose` Mach-O dylib memory/read interposition (injected only for local student Mach-O binaries to respect Apple SIP), `otool -tv` syscall inspection, Darwin `nm` symbol normalization (`___stdinp`, `___error`), `CGSession`/`pmset`/`ioreg` lock checks in `ft_lock`, AppleDouble (`._*`) tar filtering, and `rlimit`/session-group isolation.
+  * **BSD & Native Windows**: POSIX BSD hosts run Gates 1–3 & 5 (`rlimit` + process-group sandbox, fail-closed when `DT_REQUIRE_NAMESPACE_SANDBOX=1`); native Windows (`win32`) exits with status `2` directing execution to WSL2.
 * **Python Runtime**: Python `3.10+` (standard library only; required by both type annotations and bundled official `norminette` `3.3.60`). Run `./install.sh` if your OS ships an older Python.
 * **Compilers**: `gcc` or `clang` (with `g++` / `clang++` for Rank 05 C++ exercises).
 * **UNIX Toolchain**: `git`, `make`, `nm`, `ar`, `sh`, `diff`, `tar`.

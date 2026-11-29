@@ -20,25 +20,25 @@ fixed_tests:
 
     '
 - name: test_05_last_element_index
-  call: t_list c={"c",0},b={"b",&c},a={"a",&b}; printf("%s\n",(char*)ft_list_at(&a,2)->data);
+  call: t_list c = {.data = "c", .next = 0},b = {.data = "b", .next = &c},a = {.data = "a", .next = &b}; printf("%s\n",(char*)ft_list_at(&a,2)->data);
   tier: baseline
   stdout: 'c
 
     '
 - name: test_06_exact_size_out_of_bounds
-  call: t_list c={"c",0},b={"b",&c},a={"a",&b}; printf("%d\n",ft_list_at(&a,3)==NULL);
+  call: t_list c = {.data = "c", .next = 0},b = {.data = "b", .next = &c},a = {.data = "a", .next = &b}; printf("%d\n",ft_list_at(&a,3)==NULL);
   tier: edge
   stdout: '1
 
     '
 - name: test_07_single_node_index_0_and_1
-  call: t_list a={"only",0}; printf("%s:%d\n",(char*)ft_list_at(&a,0)->data,ft_list_at(&a,1)==NULL);
+  call: t_list a = {.data = "only", .next = 0}; printf("%s:%d\n",(char*)ft_list_at(&a,0)->data,ft_list_at(&a,1)==NULL);
   tier: edge
   stdout: 'only:1
 
     '
 - name: test_08_five_nodes_middle
-  call: t_list e={"5",0},d={"4",&e},c={"3",&d},b={"2",&c},a={"1",&b}; printf("%s:%s\n",(char*)ft_list_at(&a,2)->data,(char*)ft_list_at(&a,4)->data);
+  call: t_list e = {.data = "5", .next = 0},d = {.data = "4", .next = &e},c = {.data = "3", .next = &d},b = {.data = "2", .next = &c},a = {.data = "1", .next = &b}; printf("%s:%s\n",(char*)ft_list_at(&a,2)->data,(char*)ft_list_at(&a,4)->data);
   tier: baseline
   stdout: '3:5
 
@@ -50,7 +50,7 @@ fixed_tests:
 
     '
 - name: test_10_all_indices_loop
-  call: t_list d={"D",0},c={"C",&d},b={"B",&c},a={"A",&b}; for(unsigned int i=0;i<4;i++)
+  call: t_list d = {.data = "D", .next = 0},c = {.data = "C", .next = &d},b = {.data = "B", .next = &c},a = {.data = "A", .next = &b}; for(unsigned int i=0;i<4;i++)
     printf("%s",(char*)ft_list_at(&a,i)->data); printf("\n");
   tier: stress
   stdout: 'ABCD

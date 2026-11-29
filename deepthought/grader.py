@@ -20,6 +20,7 @@ import contextlib
 import copy
 from dataclasses import dataclass, field
 import difflib
+import errno
 import fnmatch
 import functools
 import hashlib
@@ -45,6 +46,8 @@ from typing import Any
 import yaml
 
 from .compiler_and_symbols import (
+    _ASM_KEYWORD_RE,
+    _FORBIDDEN_ATTR_RE,
     FLAGS_COMPILE_SAFE,
     FLAGS_DEFAULT,
     MAX_SOURCE_FILE_BYTES,
@@ -52,6 +55,7 @@ from .compiler_and_symbols import (
     extract_user_preprocessed_code,
     has_main_definition,
     strip_c_comments_and_strings,
+    verify_binary_symbols,
     verify_symbol_whitelist,
 )
 from .makefile_and_repo import audit_makefile
@@ -173,11 +177,35 @@ def _safe_load_yaml(path: Path) -> dict[str, Any]:
         return {"__yaml_error__": str(exc)}
 
 
+def _kill_isolated_tree(pid: int, *, use_subreaper: bool = False) -> None:
+    """Terminate an isolated process subtree cleanly, sweeping detached Linux descendants first."""
+    if use_subreaper:
+        # Ask dt_subreaper via SIGUSR1 to kill and reap setsid() grandchildren before closing pipes.
+        try:
+            os.kill(pid, signal.SIGUSR1)
+        except (ProcessLookupError, PermissionError):
+            pass
+        for _ in range(6):
+            try:
+                wpid, _ = os.waitpid(pid, os.WNOHANG)
+                if wpid == pid:
+                    break
+            except ChildProcessError:
+                break
+            time.sleep(0.005)
+    try:
+        os.killpg(pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass
+
+
 def _communicate_bounded(
     proc: subprocess.Popen[str],
     input_data: str | None = None,
     timeout: float = 2.0,
     max_bytes: int = 270336,
+    *,
+    use_subreaper: bool = False,
 ) -> tuple[str, str]:
     """Read process output with bounded memory buffer and hard timeout to prevent pipe flood OOM."""
     sel = selectors.DefaultSelector()
@@ -204,10 +232,7 @@ def _communicate_bounded(
     while sel.get_map():
         rem = deadline - time.time()
         if rem <= 0:
-            try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except Exception:
-                pass
+            _kill_isolated_tree(proc.pid, use_subreaper=use_subreaper)
             sel.close()
             for stream in (proc.stdin, proc.stdout, proc.stderr):
                 if stream:
@@ -247,10 +272,7 @@ def _communicate_bounded(
                     else:
                         stderr_chunks.append(chunk)
                     if tot_bytes > max_bytes:
-                        try:
-                            os.killpg(proc.pid, signal.SIGKILL)
-                        except Exception:
-                            pass
+                        _kill_isolated_tree(proc.pid, use_subreaper=use_subreaper)
                         for k in list(sel.get_map().values()):
                             sel.unregister(k.fileobj)
                         break
@@ -265,10 +287,7 @@ def _communicate_bounded(
     try:
         proc.wait(timeout=max(0.0, deadline - time.time()))
     except subprocess.TimeoutExpired:
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except Exception:
-            pass
+        _kill_isolated_tree(proc.pid, use_subreaper=use_subreaper)
         if proc.stdin:
             try:
                 proc.stdin.close()
@@ -285,7 +304,7 @@ def _communicate_bounded(
 
 
 def probe_unshare_isolation() -> tuple[bool, str]:
-    """Probe whether unprivileged Linux user/mount namespace isolation succeeds."""
+    """Probe whether unprivileged Linux user/mount/PID namespace isolation succeeds."""
     if not sys.platform.startswith("linux"):
         return (
             False,
@@ -295,7 +314,10 @@ def probe_unshare_isolation() -> tuple[bool, str]:
         "import ctypes, os, sys\n"
         "libc = ctypes.CDLL('libc.so.6', use_errno=True)\n"
         "uid, gid = os.getuid(), os.getgid()\n"
-        "if libc.unshare(0x10000000 | 0x00020000 | 0x08000000) != 0:\n"
+        "has_pid = False\n"
+        "if libc.unshare(0x10000000 | 0x00020000 | 0x08000000 | 0x20000000) == 0:\n"
+        "    has_pid = True\n"
+        "elif libc.unshare(0x10000000 | 0x00020000 | 0x08000000) != 0:\n"
         "    sys.exit(10 + ctypes.get_errno())\n"
         "try:\n"
         "    with open('/proc/self/setgroups', 'wb') as fh:\n"
@@ -308,6 +330,7 @@ def probe_unshare_isolation() -> tuple[bool, str]:
         "    fh.write(f'{gid} {gid} 1\\n'.encode('ascii'))\n"
         "if libc.mount(None, b'/', None, (1 << 14) | (1 << 18), None) != 0:\n"
         "    sys.exit(2)\n"
+        "sys.stdout.write('PIDNS' if has_pid else 'USERNS')\n"
     )
     try:
         res = subprocess.run(
@@ -319,14 +342,17 @@ def probe_unshare_isolation() -> tuple[bool, str]:
     except (OSError, subprocess.SubprocessError) as exc:
         return False, f"Linux namespace isolation probe failed: {exc}"
     if res.returncode == 0:
+        if "PIDNS" in (res.stdout or ""):
+            return (
+                True,
+                "Linux namespace sandbox: CLONE_NEWUSER|NEWNS|NEWPID + subreaper",
+            )
         return (
             True,
             "Linux namespace sandbox: CLONE_NEWUSER|NEWNS (tmpfs active)",
         )
     err_msg = (
-        os.strerror(res.returncode - 10)
-        if res.returncode > 10
-        else "kernel/AppArmor"
+        os.strerror(res.returncode - 10) if res.returncode > 10 else "kernel/AppArmor"
     )
     return (
         False,
@@ -334,18 +360,19 @@ def probe_unshare_isolation() -> tuple[bool, str]:
     )
 
 
-def _build_sandbox_preexec(cwd: Path) -> Callable[[], None]:
-    """Build a child preexec_fn that enforces Linux mount/user/net/ipc namespace isolation and POSIX rlimits.
+def _build_sandbox_preexec(
+    cwd: Path, env: dict[str, str] | None = None, *, use_pid_ns: bool = False
+) -> Callable[[], None]:
+    """Build a child preexec_fn that enforces Linux mount/user/ipc/pid namespace isolation and POSIX rlimits.
 
-    1. Enters unprivileged user + mount + network + IPC namespaces (CLONE_NEWUSER | CLONE_NEWNS | CLONE_NEWNET | CLONE_NEWIPC).
+    1. Enters unprivileged user + mount + IPC (+ optional PID) namespaces, keeping loopback
+       (127.0.0.1) intact for Rank 06 socket exercises and offline HTTP fixtures.
     2. Sets mount propagation to MS_REC | MS_PRIVATE so mounts never leak to the host.
     3. Mounts an unreadable mode-000 tmpfs over KIT_ROOT/corrections, KIT_ROOT/subjects, and KIT_ROOT/pools
        so student binaries cannot read reference solutions or test oracles via direct paths, relative paths,
        symlinks, or /proc/self/root traversal.
-    4. Applies POSIX resource limits (RLIMIT_CORE=0, RLIMIT_FSIZE=16MB, RLIMIT_AS=512MB,
-       RLIMIT_NOFILE=1024, RLIMIT_NPROC=256, RLIMIT_CPU=30s). RLIMIT_NPROC bounds a fork
-       bomb; a child that calls setsid() still escapes the process-group kill, but it
-       cannot create more than 256 processes for this UID.
+    4. Applies clamped POSIX resource limits (RLIMIT_CORE=0, RLIMIT_FSIZE=16MB, RLIMIT_AS=512MB on non-Darwin,
+       RLIMIT_NOFILE=1024, RLIMIT_NPROC=256, RLIMIT_CPU=30s).
     """
     kit_root = Path(__file__).resolve().parent.parent
     protected_candidates = [
@@ -368,7 +395,20 @@ def _build_sandbox_preexec(cwd: Path) -> Callable[[], None]:
     cwd_resolved = str(cwd.resolve())
     uid = os.getuid()
     gid = os.getgid()
-    require_ns = os.environ.get("DT_REQUIRE_NAMESPACE_SANDBOX", "0") == "1"
+    env_src = env if env is not None else os.environ
+    require_ns = env_src.get("DT_REQUIRE_NAMESPACE_SANDBOX", "0") == "1"
+
+    def _apply_limit(res_const: int, soft: int, hard: int) -> None:
+        """Apply one rlimit while clamping to the host hard ceiling so strict hosts work."""
+        import resource
+
+        cur_soft, cur_hard = resource.getrlimit(res_const)
+        if cur_hard != resource.RLIM_INFINITY:
+            hard = min(hard, cur_hard)
+            soft = min(soft, hard)
+        else:
+            soft = min(soft, hard)
+        resource.setrlimit(res_const, (soft, hard))
 
     def _preexec() -> None:
         os.setsid()
@@ -380,13 +420,19 @@ def _build_sandbox_preexec(cwd: Path) -> Callable[[], None]:
                 clone_newns = 0x00020000
                 clone_newipc = 0x08000000
                 clone_newuser = 0x10000000
+                clone_newpid = 0x20000000
                 ms_rdonly = 1
                 ms_nosuid = 2
                 ms_nodev = 4
                 ms_noexec = 8
                 ms_rec = 1 << 14
                 ms_private = 1 << 18
-                if libc.unshare(clone_newuser | clone_newns | clone_newipc) == 0:
+                base_ns_flags = clone_newuser | clone_newns | clone_newipc
+                # Isolate mount/user/IPC (and PID when supervised) while preserving loopback.
+                unshared = (
+                    use_pid_ns and libc.unshare(base_ns_flags | clone_newpid) == 0
+                ) or (libc.unshare(base_ns_flags) == 0)
+                if unshared:
                     try:
                         Path("/proc/self/setgroups").write_bytes(b"deny\n")
                     except OSError:
@@ -399,9 +445,8 @@ def _build_sandbox_preexec(cwd: Path) -> Callable[[], None]:
                     )
                     libc.mount(None, b"/", None, ms_rec | ms_private, None)
                     for pdir in protected_dirs:
-                        in_pdir = (
-                            cwd_resolved == pdir
-                            or cwd_resolved.startswith(pdir + os.sep)
+                        in_pdir = cwd_resolved == pdir or cwd_resolved.startswith(
+                            pdir + os.sep
                         )
                         if not in_pdir and os.path.isdir(pdir):
                             rc_m = libc.mount(
@@ -439,32 +484,137 @@ def _build_sandbox_preexec(cwd: Path) -> Callable[[], None]:
             except Exception:
                 if require_ns:
                     raise
+        elif require_ns:
+            raise OSError(
+                f"Linux namespace sandbox is required on unsupported OS ({sys.platform})"
+            )
+
         try:
             import resource
 
-            resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
-            resource.setrlimit(
-                resource.RLIMIT_FSIZE, (16 * 1024 * 1024, 16 * 1024 * 1024)
-            )
-            resource.setrlimit(
-                resource.RLIMIT_AS, (512 * 1024 * 1024, 512 * 1024 * 1024)
-            )
-            resource.setrlimit(resource.RLIMIT_NOFILE, (1024, 1024))
-            # Bound fork bombs and runaway CPU even when the child calls setsid().
+            _apply_limit(resource.RLIMIT_CORE, 0, 0)
+            _apply_limit(resource.RLIMIT_FSIZE, 16 * 1024 * 1024, 16 * 1024 * 1024)
+            # Darwin dyld shared cache requires >512 MB virtual address space on arm64.
+            if not sys.platform.startswith("darwin"):
+                try:
+                    _apply_limit(
+                        resource.RLIMIT_AS, 512 * 1024 * 1024, 512 * 1024 * 1024
+                    )
+                except (ValueError, OSError):
+                    pass
+            _apply_limit(resource.RLIMIT_NOFILE, 1024, 1024)
             if hasattr(resource, "RLIMIT_NPROC"):
                 try:
-                    resource.setrlimit(resource.RLIMIT_NPROC, (256, 256))
+                    _apply_limit(resource.RLIMIT_NPROC, 256, 256)
                 except (ValueError, OSError):
                     pass
             if hasattr(resource, "RLIMIT_CPU"):
                 try:
-                    resource.setrlimit(resource.RLIMIT_CPU, (30, 30))
+                    _apply_limit(resource.RLIMIT_CPU, 30, 30)
                 except (ValueError, OSError):
                     pass
         except Exception:
             pass
 
     return _preexec
+
+
+_SANITIZED_ENV_STRIP_KEYS = (
+    "PWD",
+    "OLDPWD",
+    "PYTHONPATH",
+    "FT_EXAM_BASEDIR",
+    "KIT_ROOT",
+    "MAGRATHEA_ROOT",
+)
+
+
+_MACHO_MAGICS = (
+    b"\xcf\xfa\xed\xfe",
+    b"\xfe\xed\xfa\xcf",
+    b"\xce\xfa\xed\xfe",
+    b"\xfe\xed\xfa\xce",
+    b"\xca\xfe\xba\xbe",
+    b"\xbe\xba\xfe\xca",
+    b"\xca\xfe\xba\xbf",
+    b"\xbf\xba\xfe\xca",
+)
+_DARWIN_SIP_PREFIXES = (
+    "/bin/",
+    "/sbin/",
+    "/usr/bin/",
+    "/usr/sbin/",
+    "/System/",
+    "/Library/",
+)
+
+
+def _is_darwin_student_macho(
+    cmd: Sequence[str] | str | None, cwd: Path, *, shell: bool = False
+) -> bool:
+    """Return True only when executing a local compiled Mach-O student binary directly."""
+    if shell or not cmd or isinstance(cmd, (str, bytes)):
+        return False
+    prog = str(cmd[0]).strip()
+    if (
+        "/" not in prog
+        or prog == sys.executable
+        or prog.startswith(_DARWIN_SIP_PREFIXES)
+    ):
+        return False
+    try:
+        cwd_res = cwd.resolve()
+        cand = (
+            (cwd_res / prog).resolve()
+            if not os.path.isabs(prog)
+            else Path(prog).resolve()
+        )
+        if not cand.is_file() or not cand.is_relative_to(cwd_res):
+            return False
+        with cand.open("rb") as fh:
+            return fh.read(4) in _MACHO_MAGICS
+    except OSError:
+        return False
+
+
+def _sanitize_child_env(
+    env: dict[str, str],
+    cwd: Path,
+    *,
+    cmd: Sequence[str] | str | None = None,
+    shell: bool = False,
+) -> dict[str, str]:
+    """Strip host evaluator path variables and inject Darwin interposition only for student Mach-O binaries."""
+    cleaned = dict(env)
+    for k in _SANITIZED_ENV_STRIP_KEYS:
+        cleaned.pop(k, None)
+    cleaned["PWD"] = str(cwd)
+    if sys.platform.startswith("darwin"):
+        cleaned["COPYFILE_DISABLE"] = "1"
+        # Strip inherited harness dylibs so SIP system tools and host compilers stay clean,
+        # then attach interposition only when directly executing a student Mach-O executable.
+        raw_dyld = cleaned.get("DYLD_INSERT_LIBRARIES", "").strip()
+        kept_dyld = [
+            p
+            for p in raw_dyld.split(":")
+            if p and "libsandbox_harness_" not in os.path.basename(p)
+        ]
+        if kept_dyld:
+            cleaned["DYLD_INSERT_LIBRARIES"] = ":".join(kept_dyld)
+        else:
+            cleaned.pop("DYLD_INSERT_LIBRARIES", None)
+        if _is_darwin_student_macho(cmd, cwd, shell=shell) and any(
+            cleaned.get(k)
+            for k in ("DT_CHECK_LEAKS", "DT_FAIL_MALLOC_AT", "DT_CHUNK_READ")
+        ):
+            dylib = _ensure_darwin_sandbox_dylib(Path(__file__).resolve().parent.parent)
+            if dylib is not None and dylib.is_file():
+                cleaned["DYLD_INSERT_LIBRARIES"] = (
+                    f"{dylib}:{cleaned['DYLD_INSERT_LIBRARIES']}"
+                    if kept_dyld
+                    else str(dylib)
+                )
+    return cleaned
 
 
 def _run_isolated(
@@ -480,11 +630,103 @@ def _run_isolated(
     killing all child/daemon processes on timeout or exit (`GRD-001`, `MUT-C07`, `MUT-C08`).
     Uses bounded stream reading to prevent pipe flood memory exhaustion (OOM).
     """
-    run_env = dict(env if env is not None else os.environ)
-    run_env.setdefault("DT_ARENA_STATS_FILE", str(Path(cwd) / "__dt_arena_stats.jsonl"))
+    if sys.platform == "win32":
+        raise RuntimeError(
+            "Native Windows is not supported; run Magrathea inside WSL2, Linux, or macOS."
+        )
+    kit_root = Path(__file__).resolve().parent.parent
+    cwd_res = Path(cwd).resolve()
+    corr_dir = (kit_root / "corrections").resolve()
+    if corr_dir.exists() and cwd_res.is_relative_to(corr_dir):
+        raise PermissionError(
+            f"Refusing to run isolated child directly inside protected directory: {corr_dir}"
+        )
+    run_env = _sanitize_child_env(
+        dict(env if env is not None else os.environ), cwd_res, cmd=cmd, shell=shell
+    )
+    run_env.setdefault("DT_ARENA_STATS_FILE", str(cwd_res / "__dt_arena_stats.jsonl"))
+
+    subreaper_bin = (
+        _ensure_linux_subreaper(kit_root) if sys.platform.startswith("linux") else None
+    )
+    if subreaper_bin is not None:
+        leak_r, leak_w = os.pipe()
+        os.set_inheritable(leak_w, True)
+        run_env["DT_SUBREAPER_FD"] = str(leak_w)
+        if shell:
+            cmd_str = cmd if isinstance(cmd, str) else " ".join(str(x) for x in cmd)
+            popen_cmd: Sequence[str] | str = [
+                str(subreaper_bin),
+                "--",
+                "/bin/sh",
+                "-c",
+                cmd_str,
+            ]
+        else:
+            cmd_list = [cmd] if isinstance(cmd, str) else [str(x) for x in cmd]
+            popen_cmd = [str(subreaper_bin), "--", *cmd_list]
+        try:
+            try:
+                proc = subprocess.Popen(
+                    popen_cmd,
+                    cwd=str(cwd_res),
+                    env=run_env,
+                    stdin=subprocess.PIPE
+                    if input_data is not None
+                    else subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    errors="replace",
+                    shell=False,
+                    pass_fds=(leak_w,),
+                    preexec_fn=_build_sandbox_preexec(
+                        cwd_res, run_env, use_pid_ns=True
+                    ),
+                )
+            finally:
+                os.close(leak_w)
+        except Exception:
+            os.close(leak_r)
+            raise
+        try:
+            stdout, stderr = _communicate_bounded(
+                proc, input_data=input_data, timeout=timeout, use_subreaper=True
+            )
+        except subprocess.TimeoutExpired:
+            _kill_isolated_tree(proc.pid, use_subreaper=True)
+            os.close(leak_r)
+            raise
+        try:
+            ctl_data = os.read(leak_r, 64)
+        except OSError:
+            ctl_data = b""
+        finally:
+            os.close(leak_r)
+
+        if ctl_data.startswith(b"E:"):
+            try:
+                err_no = int(ctl_data[2:].split(b"\n", 1)[0])
+            except ValueError:
+                err_no = errno.ENOENT
+            prog_name = str(cmd[0]) if not isinstance(cmd, str) and cmd else str(cmd)
+            raise OSError(err_no, os.strerror(err_no), prog_name)
+
+        leaked_bg = b"L" in ctl_data
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+            leaked_bg = True
+        except ProcessLookupError:
+            pass
+        except PermissionError:
+            leaked_bg = True
+        if leaked_bg:
+            raise subprocess.TimeoutExpired(cmd, timeout, output=stdout, stderr=stderr)
+        return subprocess.CompletedProcess(cmd, proc.returncode or 0, stdout, stderr)
+
     proc = subprocess.Popen(
         cmd,
-        cwd=str(cwd),
+        cwd=str(cwd_res),
         env=run_env,
         stdin=subprocess.PIPE if input_data is not None else subprocess.DEVNULL,
         stdout=subprocess.PIPE,
@@ -492,7 +734,7 @@ def _run_isolated(
         text=True,
         errors="replace",
         shell=shell,
-        preexec_fn=_build_sandbox_preexec(cwd),
+        preexec_fn=_build_sandbox_preexec(cwd_res, run_env),
     )
     try:
         stdout, stderr = _communicate_bounded(
@@ -521,18 +763,82 @@ def _run_isolated(
     return subprocess.CompletedProcess(cmd, proc.returncode or 0, stdout, stderr)
 
 
+# Precompute a single-pass O(N) translation table mirroring `cat -vE` control-char notation
+# while preserving tabs (`\t`) and printable UTF-8 so invisible `\r`/`\x00` bytes are obvious.
+_CAT_VE_MAP: dict[int, str] = {0: "^@", 0x7F: "^?"}
+for _cp in range(1, 32):
+    if _cp not in (9, 10):
+        _CAT_VE_MAP[_cp] = f"^{chr(_cp + 64)}"
+_CAT_VE_TABLE = str.maketrans(_CAT_VE_MAP)
+
+
+def render_cat_ve_lines(text: str) -> list[str]:
+    r"""Split strictly on '\n' and escape control characters (`\r` -> `^M`, etc.) with trailing '$'."""
+    if not text:
+        return []
+    raw_lines = text[:-1].split("\n") if text.endswith("\n") else text.split("\n")
+    return [line.translate(_CAT_VE_TABLE) + "$\n" for line in raw_lines]
+
+
+def _format_mismatch_char(ch: str) -> str:
+    """Format a single diverging character or byte clearly in <= 14 columns."""
+    escapes = {"\n": r"\n", "\r": r"\r", "\t": r"\t", "\0": r"\x00"}
+    if ch in escapes:
+        return f"'{escapes[ch]}' (0x{ord(ch):02x})"
+    if ord(ch) < 32 or ord(ch) == 127:
+        return (
+            f"'^?' (0x{ord(ch):02x})"
+            if ord(ch) == 127
+            else f"'^{chr(ord(ch) + 64)}' (0x{ord(ch):02x})"
+        )
+    return repr(ch)
+
+
+def describe_first_mismatch(expected: str, actual: str) -> str:
+    """Scan expected vs actual in O(N) to pinpoint the exact first mismatch line and column."""
+    if expected == actual:
+        return ""
+    line_no = 1
+    col_no = 1
+    limit = min(len(expected), len(actual))
+    # Advance strictly character-by-character so `\r` and `\t` preserve true 1-based positions.
+    for idx in range(limit):
+        if actual[idx] != expected[idx]:
+            msg = (
+                f"Mismatch at line {line_no}, col {col_no}: "
+                f"got {_format_mismatch_char(actual[idx])}, "
+                f"expected {_format_mismatch_char(expected[idx])}"
+            )
+            return msg[:79]
+        if actual[idx] == "\n":
+            line_no += 1
+            col_no = 1
+        else:
+            col_no += 1
+    if len(actual) < len(expected):
+        msg = (
+            f"Mismatch at line {line_no}, col {col_no}: "
+            f"got EOF, expected {_format_mismatch_char(expected[limit])}"
+        )
+    else:
+        msg = (
+            f"Mismatch at line {line_no}, col {col_no}: "
+            f"got {_format_mismatch_char(actual[limit])}, expected EOF"
+        )
+    return msg[:79]
+
+
 def _to_cat_e(text: str) -> str:
-    """Render text with '$' at the end of each line like `cat -e`."""
+    """Render text with `$` at line endings and caret notation for control bytes."""
     if not text:
         return ""
-    lines = text.splitlines(keepends=True)
-    out: list[str] = []
-    for ln in lines:
-        if ln.endswith("\n"):
-            out.append(ln[:-1].replace("\t", "^I") + "$\n")
-        else:
-            out.append(ln.replace("\t", "^I"))
-    return "".join(out)
+    ends_nl = text.endswith("\n")
+    raw_lines = text[:-1].split("\n") if ends_nl else text.split("\n")
+    last_idx = len(raw_lines) - 1
+    return "".join(
+        ln.translate(_CAT_VE_TABLE) + ("$\n" if (ends_nl or idx < last_idx) else "")
+        for idx, ln in enumerate(raw_lines)
+    )
 
 
 @dataclass
@@ -680,6 +986,13 @@ def classify_grade_error(
         )
 
     # 2. Student failures (actionable feedback without leaking solutions)
+    if "quota exceeded" in combined or "disk quota" in combined:
+        return GradeError(
+            kind="vogsphere_quota_exceeded",
+            category="student",
+            context=f"{subject_id}: {reason}",
+            suggested_fix="Remove binaries, object files, or large assets from git history and keep Vogsphere <= 100 MB.",
+        )
     if "nothing turned in" in combined or "missing" in combined:
         return GradeError(
             kind="nothing_turned_in",
@@ -1006,7 +1319,7 @@ def parse_trace_mode_arg(arg: str) -> tuple[str | None, str | None]:
 
 
 MAX_OUTPUT_BYTES = 65536
-MAX_DIFF_Preview_BYTES = 8192
+MAX_DIFF_PREVIEW_BYTES = 8192
 
 
 def _truncate_stream(text: str, limit: int = MAX_OUTPUT_BYTES) -> tuple[str, bool]:
@@ -1020,24 +1333,47 @@ def _truncate_stream(text: str, limit: int = MAX_OUTPUT_BYTES) -> tuple[str, boo
     )
 
 
+def _find_first_mismatch_index(expected: str, actual: str) -> int:
+    """Locate the exact first differing index in O(N) time and O(1) extra space."""
+    limit = min(len(expected), len(actual))
+    chunk_sz = 4096
+    pos = 0
+    while pos + chunk_sz <= limit:
+        if expected[pos : pos + chunk_sz] != actual[pos : pos + chunk_sz]:
+            break
+        pos += chunk_sz
+    while pos < limit and expected[pos] == actual[pos]:
+        pos += 1
+    return pos
+
+
+_HUNK_HEADER_RE = re.compile(r"^@@ -(\d+)(,\d+)? \+(\d+)(,\d+)? @@(.*)$")
+
+
 def format_unified_diff(
     expected: str,
     actual: str,
     label_exp: str = "test.output",
     label_got: str = "user_output",
 ) -> str:
-    """Format a bounded unified diff between expected and actual outputs."""
-    expected, _ = _truncate_stream(expected, MAX_DIFF_Preview_BYTES)
-    actual, _ = _truncate_stream(actual, MAX_DIFF_Preview_BYTES)
-    exp_has_nl = expected.endswith("\n")
-    got_has_nl = actual.endswith("\n")
-    exp_raw = expected.splitlines()
-    got_raw = actual.splitlines()
+    """Format a bounded cat -vE unified diff anchored at the true first mismatch."""
+    if expected == actual:
+        return ""
 
-    # When lines are identical except for trailing newline (Scenario A: missing \n at EOF)
-    if exp_raw == got_raw and exp_has_nl != got_has_nl:
-        line_no = max(1, len(exp_raw))
-        last_line = exp_raw[-1] if exp_raw else ""
+    # Compute the exact mismatch coordinate on full streams before slicing preview windows
+    # so discrepancies past MAX_DIFF_PREVIEW_BYTES never collapse into an empty diff.
+    mismatch_note = describe_first_mismatch(expected, actual)
+
+    if expected + "\n" == actual or actual + "\n" == expected:
+        exp_has_nl = expected.endswith("\n")
+        got_has_nl = actual.endswith("\n")
+        base_text = actual[:-1] if (got_has_nl and not exp_has_nl) else expected[:-1]
+        line_no = base_text.count("\n") + 1
+        last_nl = base_text.rfind("\n")
+        tail_seg = base_text[last_nl + 1 :]
+        if len(tail_seg) > 512:
+            tail_seg = "..." + tail_seg[-509:]
+        last_line = tail_seg.translate(_CAT_VE_TABLE)
         out = [
             f"--- {label_got}$\n",
             f"+++ {label_exp}$\n",
@@ -1049,10 +1385,49 @@ def format_unified_diff(
         out.append(f"+{last_line}$\n")
         if not exp_has_nl:
             out.append("\\ No newline at end of file$\n")
+        if mismatch_note:
+            out.append(f"{mismatch_note}\n")
         return "".join(out).rstrip("\n")
 
-    exp_lines = [line + "$\n" for line in exp_raw]
-    got_lines = [line + "$\n" for line in got_raw]
+    if (
+        len(expected) <= MAX_DIFF_PREVIEW_BYTES
+        and len(actual) <= MAX_DIFF_PREVIEW_BYTES
+    ):
+        exp_win = expected
+        act_win = actual
+        base_line = 0
+        got_reaches_eof = True
+    else:
+        mm_idx = _find_first_mismatch_index(expected, actual)
+        half = MAX_DIFF_PREVIEW_BYTES // 2
+        search_floor = max(0, mm_idx - half)
+        win_start = search_floor
+        # Step back up to 3 lines before the mismatch line so unified context remains readable.
+        nl_pos = mm_idx
+        lines_back = 0
+        while lines_back < 4:
+            found = expected.rfind("\n", search_floor, nl_pos)
+            if found == -1:
+                break
+            win_start = found + 1
+            nl_pos = found
+            lines_back += 1
+        else:
+            win_start = nl_pos + 1
+        if win_start == search_floor and search_floor > 0:
+            # Avoid slicing mid-line right after an earlier offset when a single line is huge;
+            # keep a compact lookbehind when no newline sits in the lookback window.
+            prev_nl = expected.rfind("\n", 0, search_floor)
+            if prev_nl == -1 or (mm_idx - prev_nl) > half:
+                win_start = max(0, mm_idx - 128)
+        base_line = expected.count("\n", 0, win_start)
+        win_end = mm_idx + half
+        exp_win = expected[win_start:win_end]
+        act_win = actual[win_start:win_end]
+        got_reaches_eof = win_end >= len(actual)
+
+    exp_lines = render_cat_ve_lines(exp_win)
+    got_lines = render_cat_ve_lines(act_win)
     diff = list(
         difflib.unified_diff(
             got_lines,
@@ -1062,8 +1437,22 @@ def format_unified_diff(
             n=3,
         )
     )
-    if diff and not got_has_nl and got_raw:
-        # Insert '\ No newline at end of file$' after the last '-' line
+    if diff and base_line > 0:
+        adjusted: list[str] = []
+        for dline in diff:
+            hm = _HUNK_HEADER_RE.match(dline)
+            if hm:
+                s_old = int(hm.group(1)) + base_line
+                c_old = hm.group(2) or ""
+                s_new = int(hm.group(3)) + base_line
+                c_new = hm.group(4) or ""
+                adjusted.append(f"@@ -{s_old}{c_old} +{s_new}{c_new} @@{hm.group(5)}\n")
+            else:
+                adjusted.append(dline)
+        diff = adjusted
+
+    got_has_nl = actual.endswith("\n")
+    if diff and got_reaches_eof and not got_has_nl and actual:
         last_minus_idx = max(
             (
                 i
@@ -1074,7 +1463,10 @@ def format_unified_diff(
         )
         if last_minus_idx != -1:
             diff.insert(last_minus_idx + 1, "\\ No newline at end of file$\n")
-    return "".join(diff).rstrip("\n")
+    body = "".join(diff).rstrip("\n")
+    if mismatch_note:
+        return f"{body}\n{mismatch_note}" if body else mismatch_note
+    return body
 
 
 @functools.lru_cache(maxsize=1)
@@ -1459,7 +1851,7 @@ def _validate_turnin_tree(
     except OSError:
         pass
 
-    src_suffixes = {".c", ".h", ".cpp", ".hpp", ".cc", ".cxx", ".inc"}
+    src_suffixes = {".c", ".h", ".cpp", ".hpp", ".cc", ".cxx", ".inc", ".py"}
     seen: set[Path] = set()
     for entry in candidates:
         if entry in seen:
@@ -1509,6 +1901,46 @@ def _validate_turnin_tree(
     return None
 
 
+_CPP_FORBIDDEN_CALL_RE = re.compile(
+    r"\b(?:system|popen|fork|execl|execle|execlp|execv|execve|execvp|dlopen|dlsym)\s*\("
+)
+_CPP_MEM_SHIM_CODE = (
+    "#include <cstdlib>\n"
+    "#include <new>\n"
+    "void *operator new(std::size_t sz) throw(std::bad_alloc) {\n"
+    "    void *p = std::malloc(sz ? sz : 1);\n"
+    "    if (!p) throw std::bad_alloc();\n"
+    "    return p;\n"
+    "}\n"
+    "void *operator new[](std::size_t sz) throw(std::bad_alloc) {\n"
+    "    return ::operator new(sz);\n"
+    "}\n"
+    "void operator delete(void *p) throw() { std::free(p); }\n"
+    "void operator delete[](void *p) throw() { std::free(p); }\n"
+    "#if __cplusplus >= 201402L\n"
+    "void operator delete(void *p, std::size_t) throw() { std::free(p); }\n"
+    "void operator delete[](void *p, std::size_t) throw() { std::free(p); }\n"
+    "#endif\n"
+)
+
+
+def _append_fatal_mem_stderr(trace: list[str], stderr_text: str) -> None:
+    """Append harness memory/redzone diagnostic lines from stderr when present."""
+    err_detail = (stderr_text or "").strip()
+    if err_detail and any(
+        k in err_detail
+        for k in (
+            "[REDZONE KO]",
+            "[LEAK KO]",
+            "[DOUBLE FREE KO]",
+            "[INVALID FREE KO]",
+            "[ARENA OWNERSHIP KO]",
+            "[TRACKING EXHAUSTED KO]",
+        )
+    ):
+        trace.append(err_detail)
+
+
 def evaluate_cpp_exercise(
     subj_dir: Path,
     subject_id: str,
@@ -1521,7 +1953,12 @@ def evaluate_cpp_exercise(
     kit_root = Path(__file__).resolve().parent.parent
     expected_files = meta.get("expected_files") or []
     tree_err = _validate_turnin_tree(
-        kit_root, subject_id, submit_dir, [str(e) for e in expected_files], trace, oracle_info
+        kit_root,
+        subject_id,
+        submit_dir,
+        [str(e) for e in expected_files],
+        trace,
+        oracle_info,
     )
     if tree_err is not None:
         return tree_err
@@ -1567,8 +2004,8 @@ def evaluate_cpp_exercise(
     for exp in expected_files:
         raw_txt = (submit_dir / exp).read_text(encoding="utf-8", errors="replace")
         clean_txt = strip_c_comments_and_strings(raw_txt)
-        switch_found = bool(re.search(r"\bswitch\s*\(", clean_txt))
-        if not switch_found and cxx and ("##" in clean_txt or "#define" in clean_txt):
+        user_pp = ""
+        if cxx and ("##" in clean_txt or "#define" in clean_txt):
             try:
                 pp = _run_isolated(
                     [
@@ -1588,22 +2025,32 @@ def evaluate_cpp_exercise(
                     user_pp = strip_c_comments_and_strings(
                         extract_user_preprocessed_code(pp.stdout)
                     )
-                    switch_found = bool(re.search(r"\bswitch\s*\(", user_pp))
             except (OSError, subprocess.SubprocessError):
                 pass
-        if switch_found:
-            trace.append(
-                f"{exp}: Cheating (-42): switch statement is forbidden in {subject_id}!"
-            )
-            return GradeReport(
-                subject_id,
-                False,
-                "Cheating (-42)",
-                "switch statement forbidden",
-                "\n".join(trace),
-                "",
-                oracle_info,
-            )
+        scan_blob = f"{clean_txt}\n{user_pp}"
+        for pattern, msg in (
+            (_ASM_KEYWORD_RE, "Inline assembly is strictly forbidden"),
+            (
+                _FORBIDDEN_ATTR_RE,
+                "Constructor/destructor attributes or custom init sections are strictly forbidden",
+            ),
+            (_CPP_FORBIDDEN_CALL_RE, "Forbidden process/dynamic-loading call detected"),
+            (
+                re.compile(r"\bswitch\s*\("),
+                f"switch statement is forbidden in {subject_id}!",
+            ),
+        ):
+            if pattern.search(scan_blob):
+                trace.append(f"{exp}: Cheating (-42): {msg}")
+                return GradeReport(
+                    subject_id,
+                    False,
+                    "Cheating (-42)",
+                    f"Cheating (-42): {msg}",
+                    "\n".join(trace),
+                    "",
+                    oracle_info,
+                )
 
     if not cxx:
         return GradeReport(
@@ -1639,8 +2086,23 @@ def evaluate_cpp_exercise(
             str(tests_cfg.get("main_cpp") or tests_cfg.get("main_code") or ""),
             encoding="utf-8",
         )
+        # Skip sandbox_harness.o and C++ new/delete interposition for signal-driven python_harness daemons to avoid spinlock deadlocks during async termination.
+        has_py_harness = any(
+            "python_harness" in ft for ft in (tests_cfg.get("fixed_tests") or [])
+        )
+        cpp_strict_flags = (
+            [] if has_py_harness else _get_strict_sandbox_flags(kit_root, work)
+        )
+        use_cpp_mem = (not has_py_harness) and (
+            bool(cpp_strict_flags) or sys.platform.startswith("darwin")
+        )
+        cpp_mem_inputs: list[str] = []
+        if use_cpp_mem:
+            (work / "__dt_cpp_mem.cpp").write_text(_CPP_MEM_SHIM_CODE, encoding="utf-8")
+            cpp_mem_inputs = ["__dt_cpp_mem.cpp"]
         cpp_srcs = [exp for exp in expected_files if str(exp).endswith(".cpp")] + [
-            "__dt_main.cpp"
+            *cpp_mem_inputs,
+            "__dt_main.cpp",
         ]
         cproc = _run_isolated(
             [
@@ -1650,6 +2112,7 @@ def evaluate_cpp_exercise(
                 "-Werror",
                 "-std=c++98",
                 *cpp_srcs,
+                *cpp_strict_flags,
                 "-o",
                 "user_exe",
             ],
@@ -1668,8 +2131,18 @@ def evaluate_cpp_exercise(
                 oracle_info,
             )
         (work / "__dt_main.cpp").unlink(missing_ok=True)
+        (work / "__dt_cpp_mem.cpp").unlink(missing_ok=True)
         for obj_f in work.glob("*.o"):
-            obj_f.unlink(missing_ok=True)
+            if obj_f.name != "sandbox_harness.o":
+                obj_f.unlink(missing_ok=True)
+        cpp_leak_env = {
+            **os.environ,
+            **(
+                {"DT_CHECK_LEAKS": "1"}
+                if (not has_py_harness and meta.get("check_leaks") is not False)
+                else {}
+            ),
+        }
         if not tests_cfg.get("main_cpp") and tests_cfg.get("fixed_tests"):
             for idx, ft in enumerate(tests_cfg["fixed_tests"], start=1):
                 exp_out = (
@@ -1713,6 +2186,7 @@ def evaluate_cpp_exercise(
                     rproc = _run_isolated(
                         [str(work / "user_exe"), *cmd_args],
                         cwd=work,
+                        env=cpp_leak_env,
                         input_data=ft.get("stdin"),
                         timeout=2.0,
                     )
@@ -1726,6 +2200,22 @@ def evaluate_cpp_exercise(
                         "",
                         oracle_info,
                     )
+                if rproc.returncode != 0:
+                    sig_name, sig_reason, is_fatal = classify_process_exit_status(
+                        rproc.returncode, rproc.stderr
+                    )
+                    if is_fatal:
+                        _append_fatal_mem_stderr(trace, rproc.stderr)
+                        trace.append(f"Command got killed by a {sig_name}\nGrade: 0")
+                        return GradeReport(
+                            subject_id,
+                            False,
+                            sig_name,
+                            sig_reason,
+                            "\n".join(trace),
+                            "",
+                            oracle_info,
+                        )
                 if exp_rc is not None and rproc.returncode != exp_rc:
                     return GradeReport(
                         subject_id,
@@ -1764,7 +2254,9 @@ def evaluate_cpp_exercise(
             )
 
         try:
-            rproc = _run_isolated([str(work / "user_exe")], cwd=work, timeout=2.0)
+            rproc = _run_isolated(
+                [str(work / "user_exe")], cwd=work, env=cpp_leak_env, timeout=2.0
+            )
         except subprocess.TimeoutExpired:
             return GradeReport(
                 subject_id,
@@ -1799,6 +2291,7 @@ def evaluate_cpp_exercise(
                     rproc.returncode, rproc.stderr
                 )
                 if is_fatal:
+                    _append_fatal_mem_stderr(trace, rproc.stderr)
                     trace.append(f"Command got killed by a {sig_name}\nGrade: 0")
                     return GradeReport(
                         subject_id,
@@ -1825,6 +2318,12 @@ def evaluate_cpp_exercise(
             ec_cpp = f"__dt_extra_{ec_idx}.cpp"
             ec_exe = f"user_extra_{ec_idx}"
             (work / ec_cpp).write_text(str(ec.get("main_cpp") or ""), encoding="utf-8")
+            ec_mem_inputs: list[str] = []
+            if use_cpp_mem:
+                (work / "__dt_cpp_mem.cpp").write_text(
+                    _CPP_MEM_SHIM_CODE, encoding="utf-8"
+                )
+                ec_mem_inputs = ["__dt_cpp_mem.cpp"]
             ec_cproc = _run_isolated(
                 [
                     cxx,
@@ -1833,7 +2332,9 @@ def evaluate_cpp_exercise(
                     "-Werror",
                     "-std=c++98",
                     *user_cpp_srcs,
+                    *ec_mem_inputs,
                     ec_cpp,
+                    *cpp_strict_flags,
                     "-o",
                     ec_exe,
                 ],
@@ -1854,10 +2355,14 @@ def evaluate_cpp_exercise(
                     oracle_info,
                 )
             (work / ec_cpp).unlink(missing_ok=True)
+            (work / "__dt_cpp_mem.cpp").unlink(missing_ok=True)
             for obj_f in work.glob("*.o"):
-                obj_f.unlink(missing_ok=True)
+                if obj_f.name != "sandbox_harness.o":
+                    obj_f.unlink(missing_ok=True)
             try:
-                ec_rproc = _run_isolated([str(work / ec_exe)], cwd=work, timeout=2.0)
+                ec_rproc = _run_isolated(
+                    [str(work / ec_exe)], cwd=work, env=cpp_leak_env, timeout=2.0
+                )
             except subprocess.TimeoutExpired:
                 return GradeReport(
                     subject_id,
@@ -1879,6 +2384,7 @@ def evaluate_cpp_exercise(
                         ec_rproc.returncode, ec_rproc.stderr
                     )
                     if is_fatal:
+                        _append_fatal_mem_stderr(trace, ec_rproc.stderr)
                         trace.append(
                             f"[{ec_name}] Command got killed by a {sig_name}\nGrade: 0"
                         )
@@ -1965,34 +2471,56 @@ def evaluate_python_exercise(
     oracle_info: dict,
 ) -> GradeReport:
     """Evaluate a Python exercise submission against script fixtures."""
+    kit_root = Path(__file__).resolve().parent.parent
     expected_files = meta.get("expected_files") or [f"{subject_id}.py"]
-    py_file = submit_dir / expected_files[0]
-    if not py_file.exists():
-        trace.append(
-            f"Missing expected turn-in file: '{expected_files[0]}'\nNothing turned in\nGrade: 0"
-        )
-        return GradeReport(
-            subject_id,
-            False,
-            "Nothing turned in",
-            f"Missing {expected_files[0]}",
-            "\n".join(trace),
-            "",
-            oracle_info,
-        )
+    tree_err = _validate_turnin_tree(
+        kit_root,
+        subject_id,
+        submit_dir,
+        [str(e) for e in expected_files],
+        trace,
+        oracle_info,
+    )
+    if tree_err is not None:
+        return tree_err
 
-    content = py_file.read_text(encoding="utf-8", errors="ignore").strip()
-    if not content:
-        trace.append("Empty Python file turned in\nNothing turned in\nGrade: 0")
-        return GradeReport(
-            subject_id,
-            False,
-            "Nothing turned in",
-            "Empty Python file",
-            "\n".join(trace),
-            "",
-            oracle_info,
+    for exp in expected_files:
+        p = submit_dir / str(exp)
+        if not p.is_file():
+            trace.append(
+                f"Missing expected turn-in file: '{exp}'\nNothing turned in\nGrade: 0"
+            )
+            return GradeReport(
+                subject_id,
+                False,
+                "Nothing turned in",
+                f"Missing {exp}",
+                "\n".join(trace),
+                "",
+                oracle_info,
+            )
+        if not p.read_text(encoding="utf-8", errors="ignore").strip():
+            trace.append(
+                f"Empty Python file turned in: '{exp}'\nNothing turned in\nGrade: 0"
+            )
+            return GradeReport(
+                subject_id,
+                False,
+                "Nothing turned in",
+                "Empty Python file",
+                "\n".join(trace),
+                "",
+                oracle_info,
+            )
+
+    if expected_files and not any("*" in str(exp) for exp in expected_files):
+        extras = _find_extraneous_files(
+            submit_dir, subj_dir, [str(e) for e in expected_files]
         )
+        if extras:
+            return _extraneous_files_report(subject_id, extras, trace, oracle_info)
+
+    py_file = submit_dir / expected_files[0]
 
     tests_yml_path = subj_dir / "tests.yml"
     tests_cfg = _safe_load_yaml(tests_yml_path) if tests_yml_path.exists() else {}
@@ -2025,7 +2553,10 @@ def evaluate_python_exercise(
         prefix="dt_py_", dir=str(get_executable_temp_root())
     ) as td:
         work = Path(td)
-        shutil.copy2(py_file, work / py_file.name)
+        for exp in expected_files:
+            src_py = submit_dir / str(exp)
+            if src_py.is_file():
+                shutil.copy2(src_py, work / str(exp))
         for idx, ft in enumerate(fixed_tests, start=1):
             trace.append(
                 f"\n= Test {idx} ==================================================================="
@@ -2296,7 +2827,127 @@ _WRAP_LINK_FLAGS = (
 
 _HARNESS_OBJ_CACHE_LOCK = threading.Lock()
 _HARNESS_CACHE_LOCK = _HARNESS_OBJ_CACHE_LOCK
+_DARWIN_HARNESS_DYLIB_CACHE: dict[str, tuple[Path, str]] = {}
+_LINUX_SUBREAPER_CACHE: dict[str, tuple[Path, str]] = {}
 _GRADER_TLS = threading.local()
+
+
+def _ensure_linux_subreaper(kit_root: Path) -> Path | None:
+    """Compile and cache the Linux PID-namespace/subreaper supervisor binary."""
+    if not sys.platform.startswith("linux"):
+        return None
+    sub_src = kit_root / "deepthought/dt_subreaper.c"
+    if not sub_src.exists():
+        return None
+    _, uname_s, gcc_v, _ = _cached_host_and_compiler_info()
+    h = hashlib.sha256(sub_src.read_bytes())
+    h.update(f"linux-subreaper|{uname_s}|{gcc_v}".encode())
+    digest = h.hexdigest()[:20]
+
+    cache_dir = get_executable_temp_root(kit_root) / ".dt_harness_obj_cache"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    cached_bin = cache_dir / f"dt_subreaper_{digest}"
+    entry = _LINUX_SUBREAPER_CACHE.get(digest)
+    if (
+        entry is None
+        or not cached_bin.is_file()
+        or hashlib.sha256(cached_bin.read_bytes()).hexdigest() != entry[1]
+    ):
+        with _HARNESS_OBJ_CACHE_LOCK:
+            entry = _LINUX_SUBREAPER_CACHE.get(digest)
+            if (
+                entry is None
+                or not cached_bin.is_file()
+                or hashlib.sha256(cached_bin.read_bytes()).hexdigest() != entry[1]
+            ):
+                tmp_bin = (
+                    cache_dir
+                    / f"dt_subreaper_{digest}_{os.getpid()}_{threading.get_ident()}"
+                )
+                c_cmd = [
+                    "cc",
+                    "-Wall",
+                    "-Wextra",
+                    "-Werror",
+                    "-O2",
+                    str(sub_src),
+                    "-o",
+                    str(tmp_bin),
+                ]
+                res = subprocess.run(c_cmd, capture_output=True, text=True)
+                if res.returncode == 0 and tmp_bin.is_file():
+                    os.chmod(tmp_bin, 0o755)
+                    sha = hashlib.sha256(tmp_bin.read_bytes()).hexdigest()
+                    tmp_bin.replace(cached_bin)
+                    _LINUX_SUBREAPER_CACHE[digest] = (cached_bin, sha)
+                elif tmp_bin.is_file():
+                    tmp_bin.unlink(missing_ok=True)
+    return cached_bin if cached_bin.is_file() else None
+
+
+def _ensure_darwin_sandbox_dylib(kit_root: Path) -> Path | None:
+    """Compile and cache the Mach-O DYLD_INSERT_LIBRARIES interpose harness on macOS."""
+    if not sys.platform.startswith("darwin"):
+        return None
+    harness_src = kit_root / "deepthought/sandbox_harness.c"
+    if not harness_src.exists():
+        return None
+    dep_files = [
+        harness_src,
+        kit_root / "trusted_harness/dt_arena.c",
+        kit_root / "trusted_harness/dt_arena.h",
+        kit_root / "third_party/tsoding_arena/arena.h",
+    ]
+    h = hashlib.sha256()
+    for df in dep_files:
+        if df.is_file():
+            h.update(df.read_bytes())
+    _, uname_s, gcc_v, _ = _cached_host_and_compiler_info()
+    h.update(
+        f"darwin|{uname_s}|{gcc_v}|-DDT_WRAP_MALLOC|-DDT_DARWIN_INTERPOSE".encode()
+    )
+    digest = h.hexdigest()[:20]
+
+    cache_dir = get_executable_temp_root(kit_root) / ".dt_harness_obj_cache"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    cached_dylib = cache_dir / f"libsandbox_harness_{digest}.dylib"
+    entry = _DARWIN_HARNESS_DYLIB_CACHE.get(digest)
+    if (
+        entry is None
+        or not cached_dylib.is_file()
+        or hashlib.sha256(cached_dylib.read_bytes()).hexdigest() != entry[1]
+    ):
+        with _HARNESS_OBJ_CACHE_LOCK:
+            entry = _DARWIN_HARNESS_DYLIB_CACHE.get(digest)
+            if (
+                entry is None
+                or not cached_dylib.is_file()
+                or hashlib.sha256(cached_dylib.read_bytes()).hexdigest() != entry[1]
+            ):
+                tmp_dylib = (
+                    cache_dir
+                    / f"libsandbox_harness_{digest}_{os.getpid()}_{threading.get_ident()}.dylib"
+                )
+                c_cmd = [
+                    "cc",
+                    "-dynamiclib",
+                    "-O2",
+                    f"-I{kit_root / 'trusted_harness'}",
+                    f"-I{kit_root / 'third_party/tsoding_arena'}",
+                    "-DDT_WRAP_MALLOC",
+                    "-DDT_DARWIN_INTERPOSE",
+                    str(harness_src),
+                    "-o",
+                    str(tmp_dylib),
+                ]
+                res = subprocess.run(c_cmd, capture_output=True, text=True)
+                if res.returncode == 0 and tmp_dylib.is_file():
+                    sha = hashlib.sha256(tmp_dylib.read_bytes()).hexdigest()
+                    tmp_dylib.replace(cached_dylib)
+                    _DARWIN_HARNESS_DYLIB_CACHE[digest] = (cached_dylib, sha)
+                elif tmp_dylib.is_file():
+                    tmp_dylib.unlink(missing_ok=True)
+    return cached_dylib if cached_dylib.is_file() else None
 
 
 def _get_strict_sandbox_flags(kit_root: Path, work: Path) -> list[str]:
@@ -2377,6 +3028,49 @@ def _get_strict_sandbox_flags(kit_root: Path, work: Path) -> list[str]:
         "-DDT_WRAP_MALLOC",
         *_WRAP_LINK_FLAGS,
     ]
+
+
+_RUSH00_VARIANTS: dict[str, tuple[str, str, str, str, str, str, str, str, str]] = {
+    "rush00": ("o", "-", "o", "|", " ", "|", "o", "-", "o"),
+    "rush01": ("/", "*", "\\", "*", " ", "*", "\\", "*", "/"),
+    "rush02": ("A", "B", "A", "B", " ", "B", "C", "B", "C"),
+    "rush03": ("A", "B", "C", "B", " ", "B", "A", "B", "C"),
+    "rush04": ("A", "B", "C", "B", " ", "B", "C", "B", "A"),
+}
+
+
+def render_rush00_expected(variant: str, x: int, y: int) -> str:
+    """Render expected Rush 00 output for rush00..rush04 in O(x * y) time."""
+    if x <= 0 or y <= 0:
+        return ""
+    tl, tm, tr, ml, mm, mr, bl, bm, br = _RUSH00_VARIANTS.get(
+        variant, _RUSH00_VARIANTS["rush00"]
+    )
+    lines: list[str] = []
+    for row in range(y):
+        if row == 0:
+            lch, mch, rch = tl, tm, tr
+        elif row == y - 1:
+            lch, mch, rch = bl, bm, br
+        else:
+            lch, mch, rch = ml, mm, mr
+        if x == 1:
+            lines.append(lch)
+        else:
+            lines.append(f"{lch}{mch * (x - 2)}{rch}")
+    return "\n".join(lines) + "\n"
+
+
+def _detect_rush00_variant(submit_dir: Path) -> str:
+    """Determine which Rush 00 variant (rush00..rush04) a submission implements."""
+    forced = os.environ.get("DT_RUSH00_VARIANT", "").strip().lower()
+    if forced in _RUSH00_VARIANTS:
+        return forced
+    if submit_dir.exists():
+        for v in ("rush04", "rush03", "rush02", "rush01", "rush00"):
+            if (submit_dir / f"{v}.c").is_file():
+                return v
+    return "rush00"
 
 
 def _find_extraneous_files(
@@ -2510,7 +3204,7 @@ def _grade_subject_inner(
     *,
     is_exam: bool = False,
     strict: bool = False,
-    enforce_norm: bool = False,
+    enforce_norm: bool | None = None,
     subj_dir_override: Path | None = None,
     git_log_text: str = "",
     reveal_tests: bool = False,
@@ -2548,6 +3242,28 @@ def _grade_subject_inner(
     if isinstance(oracle_info, str):
         oracle_info = {"golden_code": oracle_info}
     expected_files = meta.get("expected_files", [f"{subject_id}.c"])
+
+    if "__quota_exceeded_vogsphere__" in submit_dir.parts:
+        trace = [
+            build_deepthought_header(
+                subject_id,
+                submit_dir,
+                expected_files,
+                git_repo=None,
+                git_log_text=git_log_text,
+            )
+        ]
+        trace.append("FATAL: Vogsphere repository exceeds the 100 MB disk quota limit!")
+        trace.append("Repository exceeds 100 MB Vogsphere disk quota\nGrade: 0")
+        return GradeReport(
+            subject_id,
+            False,
+            "Vogsphere quota exceeded (>100 MB)",
+            "Repository exceeds 100 MB Vogsphere disk quota",
+            "\n".join(trace),
+            "",
+            oracle_info,
+        )
 
     if not submit_dir.exists():
         trace = [
@@ -2601,10 +3317,14 @@ def _grade_subject_inner(
     stype = str(meta.get("type", "c_program")).lower()
 
     # --- Route 1: Shell Exercises ---
+    # Official 42 Moulinette executes Piscine shell scripts directly with /bin/sh rather than
+    # applying Sh-Norm unless the caller explicitly requests norm checking (`--norm`).
     if stype in {"shell", "shell_script", "shell_file"}:
-        if (
-            (not is_exam and (strict or meta.get("norminette", True))) or enforce_norm
-        ) and stype != "shell_file":
+        run_sh_norm = (
+            (enforce_norm is True)
+            or (enforce_norm is None and bool(meta.get("shnorm", False)))
+        ) and stype != "shell_file"
+        if run_sh_norm:
             ok_norm, norm_log = run_norminette_check(
                 kit_root, [submit_dir / f for f in collected], is_shell=True
             )
@@ -2663,7 +3383,9 @@ def _grade_subject_inner(
                 "",
                 oracle_info,
             )
-        if (not is_exam and meta.get("norminette", True)) or enforce_norm:
+        if (enforce_norm is True) or (
+            enforce_norm is None and not is_exam and meta.get("norminette", True)
+        ):
             ok_n, n_log = run_norminette_check(
                 kit_root, hdr_files, rule=norminette_rule_for(meta)
             )
@@ -2771,6 +3493,29 @@ def _grade_subject_inner(
                     "",
                     oracle_info,
                 )
+            lib_sym = verify_binary_symbols(
+                work / "libft.a", meta.get("allowed_functions")
+            )
+            if not lib_sym.ok:
+                if lib_sym.raw_nm_output:
+                    trace.append(lib_sym.raw_nm_output)
+                status_sym = (
+                    lib_sym.reason
+                    if lib_sym.reason.startswith("Configuration Error")
+                    else "Cheating (-42)"
+                )
+                trace.append(
+                    f"\n>>>>>>>>>> FAILURE: Cheat detected (forbidden function) <<<<<<<<<<\n{lib_sym.reason}\nGrade: -42"
+                )
+                return GradeReport(
+                    subject_id,
+                    False,
+                    status_sym,
+                    lib_sym.reason,
+                    "\n".join(trace),
+                    "",
+                    oracle_info,
+                )
             test_main = work / "__dt_lib_main.c"
             test_main.write_text(
                 "#include <stdio.h>\n"
@@ -2855,8 +3600,18 @@ def _grade_subject_inner(
         )
 
     # --- Route 4: C Function, C Program & Project Exercises ---
+    rush00_variant = (
+        _detect_rush00_variant(submit_dir) if subject_id == "rush00" else "rush00"
+    )
+    if subject_id == "rush00":
+        expected_files = ["main.c", "ft_putchar.c", f"{rush00_variant}.c"]
     tree_err = _validate_turnin_tree(
-        kit_root, subject_id, submit_dir, [str(e) for e in expected_files], trace, oracle_info
+        kit_root,
+        subject_id,
+        submit_dir,
+        [str(e) for e in expected_files],
+        trace,
+        oracle_info,
     )
     if tree_err is not None:
         return tree_err
@@ -2936,7 +3691,9 @@ def _grade_subject_inner(
             oracle_info,
         )
 
-    if (not is_exam and meta.get("norminette", True)) or enforce_norm:
+    if (enforce_norm is True) or (
+        enforce_norm is None and not is_exam and meta.get("norminette", True)
+    ):
         ok_n, n_log = run_norminette_check(
             kit_root, norm_files, rule=norminette_rule_for(meta)
         )
@@ -2997,9 +3754,43 @@ def _grade_subject_inner(
 
         fixed_tests = tests_cfg.get("fixed_tests") or []
         oracle_tests = tests_cfg.get("oracle_tests") or []
+        if subject_id == "rush00":
+            fixed_tests = [
+                *fixed_tests,
+                {"name": "test_11_negative_dims", "args": ["-3", "4"], "stdout": ""},
+            ]
+        if subject_id == "rush00" and rush00_variant != "rush00":
+            remapped_tests: list[dict[str, Any]] = []
+            for ft in fixed_tests:
+                ft_copy = dict(ft)
+                args_list = ft_copy.get("args")
+                if isinstance(args_list, list) and len(args_list) == 2:
+                    try:
+                        rx, ry = int(args_list[0]), int(args_list[1])
+                        rendered_rush = render_rush00_expected(rush00_variant, rx, ry)
+                        if "stdout" in ft_copy:
+                            ft_copy["stdout"] = rendered_rush
+                        else:
+                            ft_copy["expected"] = rendered_rush
+                    except (TypeError, ValueError):
+                        pass
+                remapped_tests.append(ft_copy)
+            fixed_tests = remapped_tests
 
+        early_inc_dirs = [
+            submit_dir,
+            *sorted(
+                {
+                    uf.parent
+                    for uf in all_dir_files
+                    if uf.suffix in {".h", ".hpp"} and uf.parent != submit_dir
+                }
+            ),
+        ]
         is_func_ex = (stype == "c_function") or bool(profile_yml.get("common_files"))
-        student_has_main = any(has_main_definition(uf) for uf in user_files)
+        student_has_main = any(
+            has_main_definition(uf, include_dirs=early_inc_dirs) for uf in user_files
+        )
 
         if (
             is_func_ex
@@ -3016,7 +3807,7 @@ def _grade_subject_inner(
 
         if is_func_ex and not meta.get("allow_main", False):
             for uf in user_files:
-                if has_main_definition(uf):
+                if has_main_definition(uf, include_dirs=early_inc_dirs):
                     trace.append(
                         f"{uf.name}: Error: main() function is forbidden in a function exercise!\n>>>>>>>>>> FAILURE: Student left a main() function in turned-in file <<<<<<<<<<\nGrade: 0"
                     )
@@ -3034,10 +3825,18 @@ def _grade_subject_inner(
         c_sources = [
             work / uf.relative_to(submit_dir) for uf in user_files if uf.suffix == ".c"
         ]
-        inc_dirs = [work]
-        for sub_inc in ["includes", "include", "srcs", "src"]:
+        # Discover all subdirectories containing `.h`/`.hpp` headers so multi-folder Makefile
+        # projects (`inc/`, `headers/`, `src/`) pass Gate 2 symbol inspection seamlessly.
+        discovered_inc_dirs = {
+            hf.parent
+            for hf in work.rglob("*")
+            if hf.is_file() and hf.suffix in {".h", ".hpp"}
+        }
+        for sub_inc in ["includes", "include", "inc", "headers", "srcs", "src"]:
             if (work / sub_inc).is_dir():
-                inc_dirs.append(work / sub_inc)
+                discovered_inc_dirs.add(work / sub_inc)
+        discovered_inc_dirs.discard(work)
+        inc_dirs = [work, *sorted(discovered_inc_dirs)]
         inc_flags = [
             "-I.",
             *[f"-I{d.relative_to(work)}" for d in inc_dirs if d != work],
@@ -3397,7 +4196,9 @@ def _grade_subject_inner(
                     proto = ""
             if proto:
                 headers.append(proto + ";")
-            uses_btree = "t_btree" in clean_known_defs or "t_btree" in combined_tests_text
+            uses_btree = (
+                "t_btree" in clean_known_defs or "t_btree" in combined_tests_text
+            )
             uses_list = "t_list" in clean_known_defs or "t_list" in combined_tests_text
             if uses_btree:
                 dt_cmp_code = "static __attribute__((unused)) int dt_cmp(void *a, void *b) { return (*(int *)a - *(int *)b); }"
@@ -3460,7 +4261,8 @@ def _grade_subject_inner(
                         "__attribute__((weak)) t_list *ft_create_elem(void *data) { t_list *n = (t_list *)malloc(sizeof(t_list)); if (!n) return NULL; n->data = data; n->next = NULL; return n; }"
                     )
             if subject_id != "btree_create_node" and re.search(
-                r"\bbtree_create_node\s*\(", combined_tests_text + "\n" + clean_student_c
+                r"\bbtree_create_node\s*\(",
+                combined_tests_text + "\n" + clean_student_c,
             ):
                 if not re.search(
                     r"\bbtree_create_node\s*\([^;{}]*\)\s*\{", clean_known_defs
@@ -4014,10 +4816,181 @@ def _grade_subject_inner(
                         oracle_info,
                     )
                 exe_path = work / run_bin_cfg
+                bin_sym = verify_binary_symbols(exe_path, whitelist)
+                if not bin_sym.ok:
+                    if bin_sym.raw_nm_output:
+                        trace.append(bin_sym.raw_nm_output)
+                    status_sym = (
+                        bin_sym.reason
+                        if bin_sym.reason.startswith("Configuration Error")
+                        else "Cheating (-42)"
+                    )
+                    trace.append(
+                        f"\n>>>>>>>>>> FAILURE: Cheat detected (forbidden function) <<<<<<<<<<\n{bin_sym.reason}\nGrade: -42"
+                    )
+                    return GradeReport(
+                        subject_id,
+                        False,
+                        status_sym,
+                        bin_sym.reason,
+                        "\n".join(trace),
+                        "",
+                        oracle_info,
+                    )
+                # Inject Gate 4 strict memory/syscall wrappers into Makefile-built executables
+                # via a temporary compiler-driver shim after Makefile Norm audit succeeds.
+                with tempfile.TemporaryDirectory(
+                    prefix="dt_cc_shim_", dir=str(get_executable_temp_root(kit_root))
+                ) as shim_td:
+                    shim_dir = Path(shim_td)
+                    strict_flags = _get_strict_sandbox_flags(kit_root, shim_dir)
+                    if strict_flags:
+                        resolved_flags = [
+                            str((shim_dir / tok).resolve())
+                            if tok in {"sandbox_harness.o", "sandbox_harness.c"}
+                            else tok
+                            for tok in strict_flags
+                        ]
+                        flags_str = " ".join(shlex.quote(tok) for tok in resolved_flags)
+                        for cc_name in ("cc", "gcc", "clang"):
+                            real_cc = shutil.which(cc_name)
+                            if not real_cc:
+                                continue
+                            shim_bin = shim_dir / cc_name
+                            shim_bin.write_text(
+                                "#!/bin/sh\n"
+                                'for arg in "$@"; do\n'
+                                '    case "$arg" in\n'
+                                "        -c|-E|-S|-M|-MM|--version|-v|-dumpversion)\n"
+                                f'            exec {shlex.quote(real_cc)} "$@"\n'
+                                "            ;;\n"
+                                "    esac\n"
+                                "done\n"
+                                f'exec {shlex.quote(real_cc)} "$@" {flags_str}\n',
+                                encoding="utf-8",
+                            )
+                            os.chmod(shim_bin, 0o700)
+                        shim_env = {
+                            **os.environ,
+                            "PATH": f"{shim_dir}{os.pathsep}{os.environ.get('PATH', '')}",
+                        }
+                        relink_proc = _run_isolated(
+                            ["make", "re"], cwd=work, env=shim_env, timeout=10.0
+                        )
+                        if relink_proc.returncode != 0 or not exe_path.is_file():
+                            audit_makefile(work, expected_binary_or_lib=run_bin_cfg)
             else:
                 exe_path = work / "user_exe"
                 strict_flags = _get_strict_sandbox_flags(kit_root, work)
-                cprog_inputs = [str(p.relative_to(work)) for p in c_sources]
+                if subject_id == "rush00":
+                    # Authentic 42 Rush 00 allows student main.c to hardcode rush(5, 3); verify
+                    # their full binary builds/runs cleanly first, then link our rush(x, y) driver.
+                    full_inputs = [str(p.relative_to(work)) for p in c_sources]
+                    trace.append(
+                        "$> "
+                        + " ".join(
+                            [
+                                "cc",
+                                *FLAGS_DEFAULT,
+                                *[p.name for p in c_sources],
+                                "-o",
+                                "student_rush_exe",
+                            ]
+                        )
+                    )
+                    s_lproc = subprocess.run(
+                        [
+                            "cc",
+                            *FLAGS_COMPILE_SAFE,
+                            *inc_flags,
+                            *full_inputs,
+                            *strict_flags,
+                            "-o",
+                            "student_rush_exe",
+                            "-lm",
+                        ],
+                        cwd=work,
+                        capture_output=True,
+                        text=True,
+                        errors="replace",
+                    )
+                    if s_lproc.returncode != 0:
+                        trace.append(s_lproc.stderr.strip())
+                        trace.append(
+                            "Could not compile 'student_rush_exe'\nDoes not compile\nGrade: 0"
+                        )
+                        return GradeReport(
+                            subject_id,
+                            False,
+                            "Does not compile",
+                            "Does not compile",
+                            "\n".join(trace),
+                            "",
+                            oracle_info,
+                        )
+                    try:
+                        s_rproc = _run_isolated(
+                            ["./student_rush_exe"],
+                            cwd=work,
+                            env={**os.environ, "DT_CHECK_LEAKS": "1"},
+                            timeout=2.0,
+                        )
+                    except subprocess.TimeoutExpired:
+                        trace.append("Student main() timed out (> 2.0s)\nGrade: 0")
+                        return GradeReport(
+                            subject_id,
+                            False,
+                            "Timeout",
+                            "Timeout",
+                            "\n".join(trace),
+                            "",
+                            oracle_info,
+                        )
+                    if s_rproc.returncode != 0:
+                        s_sig, s_rsn, s_fatal = classify_process_exit_status(
+                            s_rproc.returncode, (s_rproc.stderr or "").strip(), False
+                        )
+                        if s_fatal:
+                            trace.append(
+                                f"Command './student_rush_exe' got killed by a {s_sig}\nGrade: 0"
+                            )
+                            return GradeReport(
+                                subject_id,
+                                False,
+                                s_sig,
+                                s_rsn,
+                                "\n".join(trace),
+                                "",
+                                oracle_info,
+                            )
+                    (work / "student_rush_exe").unlink(missing_ok=True)
+                    driver_c = work / "__dt_rush00_driver.c"
+                    driver_c.write_text(
+                        "void rush(int x, int y);\n\n"
+                        "static int dt_atoi(const char *s)\n"
+                        "{\n"
+                        "    long res = 0;\n"
+                        "    int sign = 1;\n"
+                        "    while (*s == ' ' || (*s >= 9 && *s <= 13)) s++;\n"
+                        "    if (*s == '-' || *s == '+') { if (*s == '-') sign = -1; s++; }\n"
+                        "    while (*s >= '0' && *s <= '9') { res = res * 10 + (*s - '0'); s++; }\n"
+                        "    return (int)(res * sign);\n"
+                        "}\n\n"
+                        "int main(int argc, char **argv)\n"
+                        "{\n"
+                        "    if (argc == 3)\n"
+                        "        rush(dt_atoi(argv[1]), dt_atoi(argv[2]));\n"
+                        "    return (0);\n"
+                        "}\n",
+                        encoding="utf-8",
+                    )
+                    cprog_inputs = [
+                        str(p.relative_to(work))
+                        for p in c_sources
+                        if p.name != "main.c"
+                    ] + ["__dt_rush00_driver.c"]
+                else:
+                    cprog_inputs = [str(p.relative_to(work)) for p in c_sources]
                 cmd = [
                     "cc",
                     *FLAGS_COMPILE_SAFE,
@@ -4034,7 +5007,7 @@ def _grade_subject_inner(
                         [
                             "cc",
                             *FLAGS_DEFAULT,
-                            *[p.name for p in c_sources],
+                            *[Path(p).name for p in cprog_inputs],
                             "-o",
                             "user_exe",
                         ]
@@ -4043,6 +5016,11 @@ def _grade_subject_inner(
                 lproc = subprocess.run(
                     cmd, cwd=work, capture_output=True, text=True, errors="replace"
                 )
+                if subject_id == "rush00":
+                    (work / "__dt_rush00_driver.c").unlink(missing_ok=True)
+                for obj_f in work.glob("*.o"):
+                    if obj_f.name != "sandbox_harness.o":
+                        obj_f.unlink(missing_ok=True)
                 if lproc.returncode != 0:
                     trace.append(lproc.stderr.strip())
                     trace.append(
@@ -4169,6 +5147,11 @@ def _grade_subject_inner(
                         **(
                             {"DT_CHECK_LEAKS": "1"}
                             if meta.get("check_leaks") is not False
+                            else {}
+                        ),
+                        **(
+                            {"DT_CHUNK_READ": "1"}
+                            if bool(ft.get("chunk_read") or meta.get("chunk_read"))
                             else {}
                         ),
                     }
@@ -4363,6 +5346,173 @@ def _grade_subject_inner(
                     )
                 trace.append("\nDiff OK :D")
 
+            # Strict Gate 4 torture checks for c_program: malloc() NULL failure & 1-byte stdin read().
+            if strict and fixed_tests:
+                direct_tests = [ft for ft in fixed_tests if "python_harness" not in ft]
+                if (
+                    direct_tests
+                    and (whitelist is None or "malloc" in (whitelist or []))
+                    and meta.get("null_check") is not False
+                ):
+                    for ft in direct_tests[:2]:
+                        if ft.get("map_content") is not None:
+                            (work / "MAP_FILE").write_text(
+                                str(ft["map_content"]), encoding="utf-8"
+                            )
+                        for rel_f, f_content in (ft.get("files") or {}).items():
+                            fp = work / rel_f
+                            fp.parent.mkdir(parents=True, exist_ok=True)
+                            fp.write_text(str(f_content), encoding="utf-8")
+                        n_args = [str(a) for a in (ft.get("args") or [])]
+                        n_bin = str(ft.get("argv0") or f"./{exe_path.name}")
+                        for fail_at in ("1", "2"):
+                            n_env = {
+                                **os.environ,
+                                "DT_FAIL_MALLOC_AT": fail_at,
+                                "DT_CHECK_LEAKS": "0",
+                            }
+                            try:
+                                nproc = _run_isolated(
+                                    [n_bin, *n_args],
+                                    cwd=work,
+                                    env=n_env,
+                                    input_data=ft.get("stdin"),
+                                    timeout=2.0,
+                                )
+                            except subprocess.TimeoutExpired:
+                                trace.append(
+                                    f"[Strict Mode — null_check KO]: Timeout under DT_FAIL_MALLOC_AT={fail_at}\nGrade: 0"
+                                )
+                                return GradeReport(
+                                    subject_id,
+                                    False,
+                                    "Strict KO: null_check (Segfault on malloc NULL)",
+                                    "Timeout when malloc returned NULL",
+                                    "\n".join(trace),
+                                    "Always check `if (!ptr) return ;` immediately after `malloc()`.",
+                                    oracle_info,
+                                )
+                            if nproc.returncode < 0 or nproc.returncode in {43, 44, 46}:
+                                trace.append(
+                                    f"\n[Strict Mode — null_check KO]: Crashed (rc={nproc.returncode}) when malloc #{fail_at} returned NULL!\nGrade: 0"
+                                )
+                                return GradeReport(
+                                    subject_id,
+                                    False,
+                                    "Strict KO: null_check (Segfault on malloc NULL)",
+                                    "Unprotected malloc (segfault when malloc returns NULL)",
+                                    "\n".join(trace),
+                                    "Always check `if (!ptr) return ;` immediately after `malloc()`.",
+                                    oracle_info,
+                                )
+                    trace.append("[Strict Mode]: malloc null_check: OK!")
+
+                stdin_tests = [
+                    ft
+                    for ft in direct_tests
+                    if isinstance(ft.get("stdin"), str)
+                    and len(str(ft.get("stdin"))) > 0
+                ]
+                # Apply automatic 1-byte stdin chunking by default for Piscine C programs while requiring opt-in config or DT_STRICT_CHUNK_READ=1 on exam fixtures.
+                enable_chunk_read = bool(
+                    meta.get("chunk_read") is True
+                    or tests_cfg.get("chunk_read") is True
+                    or any(ft.get("chunk_read") for ft in stdin_tests)
+                    or os.environ.get("DT_STRICT_CHUNK_READ") == "1"
+                    or (not is_exam and meta.get("chunk_read") is not False)
+                )
+                if (
+                    stdin_tests
+                    and (whitelist is None or "read" in (whitelist or []))
+                    and enable_chunk_read
+                ):
+                    for ft in stdin_tests[:2]:
+                        for rel_f, f_content in (ft.get("files") or {}).items():
+                            fp = work / rel_f
+                            fp.parent.mkdir(parents=True, exist_ok=True)
+                            fp.write_text(str(f_content), encoding="utf-8")
+                        c_args = [str(a) for a in (ft.get("args") or [])]
+                        c_bin = str(ft.get("argv0") or f"./{exe_path.name}")
+                        c_env = {
+                            **os.environ,
+                            "DT_CHUNK_READ": "1",
+                            **(
+                                {"DT_CHECK_LEAKS": "1"}
+                                if meta.get("check_leaks") is not False
+                                else {}
+                            ),
+                        }
+                        try:
+                            cproc_chunk = _run_isolated(
+                                [c_bin, *c_args],
+                                cwd=work,
+                                env=c_env,
+                                input_data=ft.get("stdin"),
+                                timeout=2.5,
+                            )
+                        except subprocess.TimeoutExpired:
+                            trace.append(
+                                "\n[Strict Mode — chunked_read KO]: Timeout under 1-byte stdin read()\nGrade: 0"
+                            )
+                            return GradeReport(
+                                subject_id,
+                                False,
+                                "Strict KO: chunked_read (Short read() on stdin failed)",
+                                "Timeout under 1-byte read() chunking",
+                                "\n".join(trace),
+                                "Loop `while ((r = read(0, buf, n)) > 0)` instead of assuming a single `read()` fills the buffer.",
+                                oracle_info,
+                            )
+                        c_sig, c_rsn, c_fatal = classify_process_exit_status(
+                            cproc_chunk.returncode,
+                            (cproc_chunk.stderr or "").strip(),
+                            False,
+                        )
+                        if c_fatal:
+                            trace.append(
+                                f"\n[Strict Mode — chunked_read KO]: {c_sig} ({c_rsn}) under 1-byte stdin read()\nGrade: 0"
+                            )
+                            return GradeReport(
+                                subject_id,
+                                False,
+                                "Strict KO: chunked_read (Short read() on stdin failed)",
+                                f"{c_sig} under 1-byte read() chunking",
+                                "\n".join(trace),
+                                "Loop `read()` until EOF and handle partial buffers.",
+                                oracle_info,
+                            )
+                        c_exp = (
+                            ft.get("stdout")
+                            if ft.get("stdout") is not None
+                            else (
+                                ft.get("expected")
+                                if ft.get("expected") is not None
+                                else ft.get("expected_stdout")
+                            )
+                        )
+                        if c_exp is not None and cproc_chunk.stdout != str(c_exp):
+                            trace.append(
+                                format_unified_diff(
+                                    str(c_exp),
+                                    cproc_chunk.stdout,
+                                    "expected_chunked_stdin",
+                                    "user_chunked_stdin",
+                                )
+                            )
+                            trace.append(
+                                "\n[Strict Mode — chunked_read KO]: Output mismatch under 1-byte stdin read()\nGrade: 0"
+                            )
+                            return GradeReport(
+                                subject_id,
+                                False,
+                                "Strict KO: chunked_read (Short read() on stdin failed)",
+                                "Output mismatch under 1-byte stdin read()",
+                                "\n".join(trace),
+                                "Do not assume one `read()` reads an entire line or file; loop until `read() == 0`.",
+                                oracle_info,
+                            )
+                    trace.append("[Strict Mode]: stdin chunked_read check: OK!")
+
         # DEF-013 Guardrail: NEVER award 100/100 if 0 tests were executed!
         if tests_executed == 0:
             trace.append(
@@ -4393,7 +5543,7 @@ def grade_subject(
     *,
     is_exam: bool = False,
     strict: bool = False,
-    enforce_norm: bool = False,
+    enforce_norm: bool | None = None,
     subj_dir_override: Path | None = None,
     git_log_text: str = "",
     reveal_tests: bool = False,

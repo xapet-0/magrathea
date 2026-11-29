@@ -1,5 +1,5 @@
 Assignment name  : skip.sh
-Turn-in directory: ex05/
+Turn-in directory: ex06/
 Expected files   : skip.sh
 Allowed functions: None
 --------------------------------------------------------------------------------

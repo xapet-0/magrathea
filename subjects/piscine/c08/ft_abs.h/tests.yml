@@ -24,6 +24,36 @@ fixed_tests:
     '
   category: Edge Case
   tier: edge
+- name: test_04_zero
+  expr: ABS(0)
+  tier: baseline
+  stdout: '0
+
+    '
+- name: test_05_positive
+  expr: ABS(1337)
+  tier: baseline
+  stdout: '1337
+
+    '
+- name: test_06_nested_abs
+  expr: ABS(-ABS(-42))
+  tier: edge
+  stdout: '42
+
+    '
+- name: test_07_expression_argument
+  expr: ABS(20 - 50) + ABS(50 - 20)
+  tier: edge
+  stdout: '60
+
+    '
+- name: test_08_ternary_and_mul_context
+  expr: 2 * ABS(-21)
+  tier: edge
+  stdout: '42
+
+    '
 subject_examples:
 - id: subj_ex_01
   origin: subject.en.txt (contract specification)

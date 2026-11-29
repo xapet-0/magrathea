@@ -1,5 +1,7 @@
 # 42 / 1337 Systems Engineering, Pedagogical Architecture & Exercise Design Specification
 
+> **Related Docs**: [README.md](../README.md) | [ARCHITECTURE.md](ARCHITECTURE.md) | [CORE_ENGINE_5_GATES.md](CORE_ENGINE_5_GATES.md)
+
 ---
 
 ## 1. The Core Divergence Across the Three Engineering Tiers
@@ -9,7 +11,7 @@ To understand the system artifacts—ranging from Bocal cluster scripts to the a
 | Engineering Tier | System Archetypes | Primary Engineering Objective | Implementation Philosophy & Coding Standard |
 | :--- | :--- | :--- | :--- |
 | **1. Cluster Infrastructure (Bocal Cluster Ops)** | `login-user`, `ft_lock`, `goinfre_setup`, `home_reset`, `radio_off`, `unminimize` | Manage hundreds of stateless cluster workstations (Linux/macOS), isolate ephemeral volumes (`goinfre` / `sgoinfre`), and enforce physical session security (`ft_lock`). | **Pragmatic, Defensive SysAdmin Bash:** Strict `set -e`, explicit UID verification (`EUID -ne 0`), hardware and PAM state queries (`loginctl`, `xrandr`, `zfs`/`lvm`), and atomic locking primitives. |
-| **2. Deterministic Automated Evaluation (Moulinette / Deepthought / ExamShell)** | `grader.py`, `sandbox_harness.c`, `auto_correc_main.sh`, `examshell` | Execute black-box and white-box verification in hermetic sandboxes without human intervention, surfacing every memory corruption and edge case. | **Deterministic Adversarial C/Python/POSIX sh:** Sequential gating (Norminette -> ELF Symbol Whitelist `nm -u` -> Redzone Canary `0xA5` -> `-ftrapv` -> Output Diff -> Watchdog SIGKILL). |
+| **2. Deterministic Automated Evaluation (Moulinette / Deepthought / ExamShell)** | `grader.py`, `sandbox_harness.c`, `dt_subreaper.c`, `auto_correc_main.sh`, `examshell` | Execute black-box and white-box verification in hermetic sandboxes without human intervention, surfacing every memory corruption and edge case. | **Deterministic Adversarial C/Python/POSIX sh:** Sequential gating (Norminette -> AST/ELF Symbol Whitelist `nm -u` -> Redzone Canary `0x5A`/`0xA5` -> `-ftrapv` -> Output Diff -> Subreaper/`CLONE_NEWPID` SIGKILL). |
 | **3. Interactive Peer Defense (1337HUB Peer-Evaluation Scale)** | Project defense sheets (e.g. `Born2beroot`) | Verify deep conceptual comprehension, verbal defense, and **Live Mutation Defense** in the presence of an evaluator to eliminate plagiarism or AI hallucination. | **Strict Interactive Audit Protocol:** Stop-on-first-failure gates, cryptographic hash verification (`signature.txt` vs `.vdi`), and live runtime parameter modifications. |
 
 ---

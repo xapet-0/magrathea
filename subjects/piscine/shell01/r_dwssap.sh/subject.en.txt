@@ -1,5 +1,5 @@
 Assignment name  : r_dwssap.sh
-Turn-in directory: ex06/
+Turn-in directory: ex07/
 Expected files   : r_dwssap.sh
 Allowed functions: None
 --------------------------------------------------------------------------------

@@ -16,7 +16,7 @@ fixed_tests:
   stdout: '123
 
     '
-- call: t_list a={"head",0}; t_list *l=&a; ft_list_push_back(&l,"tail"); printf("%s->%s\n",(char*)l->data,(char*)l->next->data);
+- call: t_list a = {.data = "head", .next = 0}; t_list *l=&a; ft_list_push_back(&l,"tail"); printf("%s->%s\n",(char*)l->data,(char*)l->next->data);
   name: ft_list_push_back_appends_to_existing
   stdout: 'head->tail
 
